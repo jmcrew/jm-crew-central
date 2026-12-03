@@ -1,0 +1,627 @@
+/* JM Crew Central — frontend (vanilla JS, sin CDNs) */
+'use strict';
+const $ = s => document.querySelector(s);
+const $$ = s => Array.from(document.querySelectorAll(s));
+const API = '';
+let token = localStorage.getItem('jmcc_token') || '';
+let role = localStorage.getItem('jmcc_role') || ''; // 'admin' | 'employee'
+let me = null;              // employee object when logged in as employee
+let employees = [];
+let credEmp = null;        // employee being edited in credential editor
+let credPhotoKey = null;   // uploaded credential photo key
+let credPhotoDataUrl = null;
+
+const INC_LABELS = {falta:'Falta', retardo:'Retardo', horas_extra:'Horas extra', vacaciones:'Vacaciones', incapacidad:'Incapacidad', permiso:'Permiso'};
+const INC_STATUS = {pendiente:'Pendiente', aprobada:'Aprobada', rechazada:'Rechazada'};
+
+/* ---------- helpers ---------- */
+function todayStr(d){ d = d || new Date(); const p=n=>String(n).padStart(2,'0'); return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate()); }
+function fmtDate(s){ if(!s) return '—'; const p=s.split('-'); return p.length===3 ? p[2]+'/'+p[1]+'/'+p[0] : s; }
+function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function showErr(msg){ const b=$('#banner'); b.textContent=msg; b.classList.remove('hidden'); $('#okBanner').classList.add('hidden'); window.scrollTo({top:0,behavior:'smooth'}); }
+function showOk(msg){ const b=$('#okBanner'); b.textContent=msg; b.classList.remove('hidden'); $('#banner').classList.add('hidden'); }
+function clearBanners(){ $('#banner').classList.add('hidden'); $('#okBanner').classList.add('hidden'); }
+function quincena(){ const n=new Date(); const y=n.getFullYear(), m=n.getMonth();
+  if(n.getDate()<=15) return {start:new Date(y,m,1), end:new Date(y,m,15), label:'1ra quincena '+mesNombre(m)+' '+y};
+  const last=new Date(y,m+1,0); return {start:new Date(y,m,16), end:last, label:'2da quincena '+mesNombre(m)+' '+y}; }
+function mesNombre(m){ return ['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'][m]; }
+
+async function api(path, opts){
+  opts = opts || {};
+  opts.headers = Object.assign({'Content-Type':'application/json'}, opts.headers||{});
+  if(token) opts.headers['Authorization']='Bearer '+token;
+  let res;
+  try{ res = await fetch(API+path, opts); }
+  catch(e){ throw new Error('No se pudo conectar con el servidor. Revisa tu conexión e inténtalo de nuevo.'); }
+  if(res.status===401){ logout(true); throw new Error('Tu sesión expiró. Vuelve a entrar.'); }
+  let data = null;
+  try{ data = await res.json(); }catch(e){ /* no JSON (p.ej. descarga) */ }
+  if(!res.ok){ throw new Error((data && (data.error||data.message)) || ('Error del servidor ('+res.status+')')); }
+  return data;
+}
+async function downloadBlob(path, filename){
+  const res = await fetch(API+path, {headers: token?{'Authorization':'Bearer '+token}:{}});
+  if(res.status===401){ logout(true); throw new Error('Tu sesión expiró. Vuelve a entrar.'); }
+  if(!res.ok){ let d=null; try{d=await res.json();}catch(e){} throw new Error((d&&(d.error||d.message))||('No se pudo generar el archivo ('+res.status+')')); }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href=url; a.download=filename; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=>URL.revokeObjectURL(url), 5000);
+}
+
+/* ---------- photos: HEIC check + downscale ---------- */
+function isHeic(file){
+  const name=(file.name||'').toLowerCase();
+  return /(\.heic|\.heif)$/.test(name) || file.type==='image/heic' || file.type==='image/heif';
+}
+function fileToDataUrl(file){
+  return new Promise((resolve,reject)=>{
+    if(isHeic(file)){ alert('Esta foto es HEIC y no se puede subir así. Por favor súbela como captura de pantalla (abre la foto, toma una captura y sube la captura).'); reject(new Error('HEIC')); return; }
+    const r=new FileReader();
+    r.onload=()=>resolve(r.result); r.onerror=()=>reject(new Error('No se pudo leer la foto.'));
+    r.readAsDataURL(file);
+  });
+}
+function downscale(dataUrl){
+  return new Promise((resolve,reject)=>{
+    const img=new Image();
+    img.onload=()=>{
+      const maxW=1280;
+      const scale=Math.min(1, maxW/img.naturalWidth);
+      const w=Math.max(1, Math.round(img.naturalWidth*scale));
+      const h=Math.max(1, Math.round(img.naturalHeight*scale));
+      const c=document.createElement('canvas'); c.width=w; c.height=h;
+      c.getContext('2d').drawImage(img,0,0,w,h);
+      resolve(c.toDataURL('image/jpeg',0.8));
+    };
+    img.onerror=()=>reject(new Error('No se pudo procesar la foto. Intenta con otra imagen.'));
+    img.src=dataUrl;
+  });
+}
+async function processPhotoFile(file){
+  const raw=await fileToDataUrl(file);
+  return await downscale(raw);
+}
+async function uploadPhoto(dataUrl, kind){
+  const r=await api('/api/upload',{method:'POST', body:JSON.stringify({dataUrl, kind})});
+  return r.key;
+}
+function getLocation(){
+  return new Promise((resolve,reject)=>{
+    if(!navigator.geolocation){ reject(new Error('Tu dispositivo no permite obtener la ubicación.')); return; }
+    navigator.geolocation.getCurrentPosition(
+      pos=>resolve({lat:pos.coords.latitude, lng:pos.coords.longitude}),
+      err=>reject(new Error('No se pudo obtener tu ubicación. Activa la ubicación y permite el acceso para registrar tu asistencia.')),
+      {enableHighAccuracy:true, timeout:15000, maximumAge:0});
+  });
+}
+
+/* ---------- session / screens ---------- */
+function showScreen(name){
+  $('#loginScreen').classList.toggle('hidden', name!=='login');
+  $('#adminPanel').classList.toggle('hidden', name!=='admin');
+  $('#empPanel').classList.toggle('hidden', name!=='employee');
+  $('#credEditor').classList.add('hidden');
+  $('#logoutBtn').classList.toggle('hidden', name==='login');
+  clearBanners();
+}
+function logout(expired){
+  token=''; role=''; me=null;
+  localStorage.removeItem('jmcc_token'); localStorage.removeItem('jmcc_role');
+  showScreen('login');
+  if(expired) showErr('Tu sesión expiró. Vuelve a entrar.');
+}
+async function init(){
+  try{
+    const st=await api('/api/state');
+    $('#adminSetupBox').classList.toggle('hidden', !!st.hasAdmin);
+    $('#adminLoginBox').classList.toggle('hidden', !st.hasAdmin);
+  }catch(e){ /* sin conexión: se muestra el login igual; el error aparecerá al intentar entrar */ }
+  if(token && role==='admin'){ showScreen('admin'); loadAdminAll(); }
+  else if(token && role==='employee'){ await loadEmployeeMe(); }
+  else showScreen('login');
+  $('#empTodayLine').textContent='Hoy es '+fmtDate(todayStr())+'.';
+}
+
+/* ---------- login ---------- */
+function setMode(mode){
+  $('#modeAdminBtn').classList.toggle('active', mode==='admin');
+  $('#modeEmpBtn').classList.toggle('active', mode==='employee');
+  $('#adminLogin').classList.toggle('hidden', mode!=='admin');
+  $('#empLogin').classList.toggle('hidden', mode!=='employee');
+  clearBanners();
+}
+$('#modeAdminBtn').addEventListener('click', ()=>setMode('admin'));
+$('#modeEmpBtn').addEventListener('click', ()=>setMode('employee'));
+$('#logoutBtn').addEventListener('click', ()=>logout(false));
+
+$('#setupBtn').addEventListener('click', async ()=>{
+  const p=$('#setupPass').value, p2=$('#setupPass2').value;
+  if(p.length<6) return showErr('La contraseña debe tener al menos 6 caracteres.');
+  if(p!==p2) return showErr('Las contraseñas no coinciden.');
+  try{
+    const r=await api('/api/admin/setup',{method:'POST', body:JSON.stringify({password:p})});
+    token=r.token; role='admin';
+    localStorage.setItem('jmcc_token', token); localStorage.setItem('jmcc_role', role);
+    showScreen('admin'); showOk('Contraseña creada. Bienvenido, administrador.'); loadAdminAll();
+  }catch(e){ showErr(e.message); }
+});
+$('#adminLoginBtn').addEventListener('click', async ()=>{
+  const p=$('#adminPass').value;
+  if(!p) return showErr('Escribe tu contraseña.');
+  try{
+    const r=await api('/api/admin/login',{method:'POST', body:JSON.stringify({password:p})});
+    token=r.token; role='admin';
+    localStorage.setItem('jmcc_token', token); localStorage.setItem('jmcc_role', role);
+    $('#adminPass').value='';
+    showScreen('admin'); loadAdminAll();
+  }catch(e){ showErr(e.message); }
+});
+$('#adminPass').addEventListener('keydown', e=>{ if(e.key==='Enter') $('#adminLoginBtn').click(); });
+$('#empLoginBtn').addEventListener('click', async ()=>{
+  const code=$('#empCode').value.trim().toUpperCase();
+  if(code.length!==8) return showErr('El código debe tener 8 caracteres.');
+  try{
+    const r=await api('/api/employee/login',{method:'POST', body:JSON.stringify({code})});
+    token=r.token; role='employee'; me=r.employee;
+    localStorage.setItem('jmcc_token', token); localStorage.setItem('jmcc_role', role);
+    $('#empCode').value='';
+    showScreen('employee'); renderEmployee();
+  }catch(e){ showErr(e.message); }
+});
+$('#empCode').addEventListener('keydown', e=>{ if(e.key==='Enter') $('#empLoginBtn').click(); });
+
+/* ---------- ADMIN: tabs ---------- */
+$('#adminTabs').addEventListener('click', e=>{
+  const b=e.target.closest('button[data-tab]'); if(!b) return;
+  $$('#adminTabs button').forEach(x=>x.classList.toggle('active', x===b));
+  $$('.tab-page').forEach(p=>p.classList.add('hidden'));
+  $('#tab-'+b.dataset.tab).classList.remove('hidden');
+  if(b.dataset.tab==='asistencia') loadAttendance();
+  if(b.dataset.tab==='incidencias') loadAdminIncidences();
+  if(b.dataset.tab==='concentrado') loadCuadroPreview();
+});
+
+/* ---------- ADMIN: empleados ---------- */
+async function loadEmployees(){
+  try{
+    const r=await api('/api/employees');
+    employees=r.employees||[];
+    renderEmployees();
+    const sel=$('#attEmp'); const cur=sel.value;
+    sel.innerHTML='<option value="">Todos los empleados</option>'+employees.map(e=>'<option value="'+e.id+'">'+esc(e.name)+' — '+esc(e.store||'')+'</option>').join('');
+    sel.value=cur;
+  }catch(e){ showErr(e.message); }
+}
+function renderEmployees(){
+  const box=$('#empList');
+  if(!employees.length){ box.innerHTML='<div class="empty"><div class="big">👥</div><p>Aún no hay empleados.<br>Agrega el primer empleado con el formulario de arriba.</p></div>'; return; }
+  box.innerHTML=employees.map(e=>{
+    const cred = e.hasCredential ? ('Credencial: '+(e.credential_status==='activa'?'activa':'de baja')) : 'Sin credencial';
+    return '<div class="emp"><div class="name">'+esc(e.name)+'</div>'
+      +'<div class="muted">'+esc(e.position||'')+' &middot; '+esc(e.store||'')+'</div>'
+      +'<div style="margin-top:6px"><span class="badge '+(e.status==='activo'?'activo':'baja')+'">'+(e.status==='activo'?'Activo':'De baja')+'</span> '
+      +'<span class="badge '+(e.credential_status==='activa'?'activo':(e.hasCredential?'pendiente':'baja'))+'">'+esc(cred)+'</span></div>'
+      +'<div style="margin-top:8px">Código de acceso: <span class="code">'+esc(e.code||'—')+'</span> '
+      +'<button class="btn ghost small" type="button" data-copy-code="'+esc(e.code||'')+'">Copiar código</button></div>'
+      +'<div class="btn-row">'
+      +'<button class="btn small" type="button" data-edit="'+e.id+'">Editar</button>'
+      +'<button class="btn small '+(e.status==='activo'?'red':'green')+'" type="button" data-status="'+e.id+'" data-cur="'+e.status+'">'+(e.status==='activo'?'Dar de baja':'Reingreso')+'</button>'
+      +'<button class="btn small ghost" type="button" data-newcode="'+e.id+'">Nuevo código</button>'
+      +'<button class="btn small ghost" type="button" data-comprobante="'+e.id+'">Comprobante</button>'
+      +'<button class="btn small teal" type="button" data-cred="'+e.id+'">Credencial</button>'
+      +'</div></div>';
+  }).join('');
+}
+$('#empList').addEventListener('click', async e=>{
+  const b=e.target.closest('button'); if(!b) return;
+  if(b.dataset.copyCode){ try{ await navigator.clipboard.writeText(b.dataset.copyCode); showOk('Código copiado.'); }catch(_){ showErr('No se pudo copiar el código. Cópialo manualmente.'); } return; }
+  const id=b.dataset.edit||b.dataset.status||b.dataset.newcode||b.dataset.comprobante||b.dataset.cred;
+  const emp=employees.find(x=>String(x.id)===String(id)); if(!emp) return;
+  if(b.dataset.edit){
+    $('#fEditId').value=emp.id; $('#fName').value=emp.name||''; $('#fPosition').value=emp.position||'';
+    $('#fStore').value=emp.store||''; $('#fStart').value=emp.start_date||'';
+    $('#fSalary').value=emp.salary_base==null?'':emp.salary_base; $('#fComm').value=emp.commission==null?'':emp.commission;
+    $('#empSubmitBtn').textContent='Guardar cambios'; $('#empCancelEdit').classList.remove('hidden');
+    window.scrollTo({top:0,behavior:'smooth'});
+  } else if(b.dataset.status){
+    const next=b.dataset.cur==='activo'?'baja':'activo';
+    if(!confirm(next==='baja' ? '¿Dar de baja a '+emp.name+'?' : '¿Reingresar a '+emp.name+'?')) return;
+    try{ await api('/api/employees/'+emp.id+'/status',{method:'POST', body:JSON.stringify({status:next})}); showOk(next==='baja'?'Empleado dado de baja.':'Empleado reingresado.'); loadEmployees(); }
+    catch(err){ showErr(err.message); }
+  } else if(b.dataset.newcode){
+    try{ const r=await api('/api/employees/'+emp.id+'/regenerate-code',{method:'POST', body:'{}'}); showOk('Nuevo código para '+emp.name+': '+r.code); loadEmployees(); }
+    catch(err){ showErr(err.message); }
+  } else if(b.dataset.comprobante){
+    openComprobanteUpload(emp);
+  } else if(b.dataset.cred){
+    openCredEditor(emp);
+  }
+});
+$('#empCancelEdit').addEventListener('click', ()=>{ $('#empForm').reset(); $('#fEditId').value=''; $('#empSubmitBtn').textContent='Agregar empleado'; $('#empCancelEdit').classList.add('hidden'); });
+$('#empForm').addEventListener('submit', async e=>{
+  e.preventDefault();
+  const payload={
+    name:$('#fName').value.trim(), position:$('#fPosition').value.trim(), store:$('#fStore').value.trim(),
+    salary_base:$('#fSalary').value===''?null:Number($('#fSalary').value),
+    commission:$('#fComm').value===''?null:Number($('#fComm').value),
+    start_date:$('#fStart').value||null
+  };
+  if(!payload.name||!payload.position||!payload.store) return showErr('Completa nombre, puesto y tienda.');
+  const editId=$('#fEditId').value;
+  try{
+    if(editId){ await api('/api/employees/'+editId,{method:'PUT', body:JSON.stringify(payload)}); showOk('Empleado actualizado.'); }
+    else{ const r=await api('/api/employees',{method:'POST', body:JSON.stringify(payload)}); showOk('Empleado agregado. Su código de acceso es: '+(r.employee&&r.employee.code||'')); }
+    $('#empForm').reset(); $('#fEditId').value=''; $('#empSubmitBtn').textContent='Agregar empleado'; $('#empCancelEdit').classList.add('hidden');
+    loadEmployees();
+  }catch(err){ showErr(err.message); }
+});
+function openComprobanteUpload(emp){
+  const input=document.createElement('input'); input.type='file'; input.accept='image/*';
+  input.onchange=async ()=>{
+    const f=input.files[0]; if(!f) return;
+    try{
+      const dataUrl=await processPhotoFile(f);
+      await api('/api/employees/'+emp.id+'/comprobante',{method:'POST', body:JSON.stringify({dataUrl})});
+      showOk('Comprobante de '+emp.name+' guardado.');
+    }catch(err){ if(err.message!=='HEIC') showErr(err.message); }
+  };
+  input.click();
+}
+
+/* ---------- ADMIN: asistencia ---------- */
+function setDefaultRanges(){
+  const q=quincena();
+  $('#attStart').value=todayStr(q.start); $('#attEnd').value=todayStr(q.end);
+  $('#concStart').value=todayStr(q.start); $('#concEnd').value=todayStr(q.end);
+  $('#concLabel').value=q.label;
+}
+async function loadAttendance(){
+  const start=$('#attStart').value, end=$('#attEnd').value, emp=$('#attEmp').value;
+  if(!start||!end) return showErr('Elige el rango de fechas.');
+  try{
+    let url='/api/attendance?start='+start+'&end='+end;
+    if(emp) url+='&employee_id='+encodeURIComponent(emp);
+    const r=await api(url);
+    renderAttendance(r.days||[]);
+  }catch(e){ showErr(e.message); }
+}
+function renderAttendance(days){
+  const box=$('#attList');
+  if(!days.length){ box.innerHTML='<div class="empty"><div class="big">📅</div><p>Aún no hay registros de asistencia en ese rango.</p></div>'; return; }
+  box.innerHTML='<div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Empleado / Tienda</th><th>Entrada</th><th>Salida</th><th>Ubicación</th><th></th></tr></thead><tbody>'
+    + days.map(d=>{
+      const kind = d.kind==='descanso' ? '<span class="badge pendiente">Día de descanso</span>' : d.kind==='capacitacion' ? '<span class="badge pendiente">Capacitación</span>' : '';
+      const photos = (d.checkin_photo_key?'<img class="thumb" src="/api/uploads/'+esc(d.checkin_photo_key)+'" alt="Check-in" data-photo="/api/uploads/'+esc(d.checkin_photo_key)+'">':'')
+        + (d.checkout_photo_key?' <img class="thumb" src="/api/uploads/'+esc(d.checkout_photo_key)+'" alt="Check-out" data-photo="/api/uploads/'+esc(d.checkout_photo_key)+'">':'');
+      const loc = d.checkin_lat!=null ? '<a href="https://maps.google.com/?q='+d.checkin_lat+','+d.checkin_lng+'" target="_blank" rel="noopener">Ver entrada</a>'
+        + (d.checkout_lat!=null ? '<br><a href="https://maps.google.com/?q='+d.checkout_lat+','+d.checkout_lng+'" target="_blank" rel="noopener">Ver salida</a>':'') : '—';
+      return '<tr><td>'+fmtDate(d.date)+'<br>'+kind+(d.note?'<br><span class="muted small">'+esc(d.note)+'</span>':'')+'</td>'
+        +'<td><strong>'+esc(d.employee_name||'')+'</strong><br><span class="muted">'+esc(d.store||'')+'</span></td>'
+        +'<td>'+(d.checkin_time||'—')+'</td><td>'+(d.checkout_time||'—')+'</td>'
+        +'<td>'+loc+'</td><td>'+photos+'<br><button class="btn red small" type="button" data-del-att="'+d.id+'">Eliminar</button></td></tr>';
+    }).join('')+'</tbody></table></div>';
+}
+$('#attFilterBtn').addEventListener('click', loadAttendance);
+$('#attList').addEventListener('click', async e=>{
+  const img=e.target.closest('img[data-photo]'); if(img){ openPhoto(img.dataset.photo); return; }
+  const b=e.target.closest('button[data-del-att]'); if(!b) return;
+  if(!confirm('¿Eliminar este registro de asistencia?')) return;
+  try{ await api('/api/attendance/'+b.dataset.delAtt,{method:'DELETE'}); showOk('Registro eliminado.'); loadAttendance(); }
+  catch(err){ showErr(err.message); }
+});
+function openPhoto(src){ $('#photoFull').src=src; $('#photoModal').classList.remove('hidden'); }
+$('#photoClose').addEventListener('click', ()=>{ $('#photoModal').classList.add('hidden'); $('#photoFull').src=''; });
+$('#photoModal').addEventListener('click', e=>{ if(e.target.id==='photoModal'){ $('#photoModal').classList.add('hidden'); $('#photoFull').src=''; } });
+
+/* ---------- ADMIN: incidencias ---------- */
+async function loadAdminIncidences(){
+  try{
+    const r=await api('/api/incidences');
+    const list=r.incidences||[];
+    const box=$('#adminIncList');
+    if(!list.length){ box.innerHTML='<div class="empty"><div class="big">📋</div><p>Aún no hay incidencias.</p></div>'; return; }
+    box.innerHTML=list.map(i=>'<div class="emp"><div class="name">'+esc(i.employee_name||'')+'</div>'
+      +'<div><strong>'+esc(INC_LABELS[i.type]||i.type)+'</strong> &middot; '+fmtDate(i.start_date)+' al '+fmtDate(i.end_date)+'</div>'
+      +(i.detail?'<div class="muted">'+esc(i.detail)+'</div>':'')
+      +'<div style="margin-top:6px"><span class="badge '+(i.status==='aprobada'?'activo':i.status==='rechazada'?'baja':'pendiente')+'">'+esc(INC_STATUS[i.status]||i.status)+'</span></div>'
+      +(i.status==='pendiente'
+        ? '<div class="btn-row"><button class="btn green small" type="button" data-resolve="'+i.id+'" data-st="aprobada">Aprobar</button>'
+          +'<button class="btn red small" type="button" data-resolve="'+i.id+'" data-st="rechazada">Rechazar</button></div>' : '')
+      +'</div>').join('');
+  }catch(e){ showErr(e.message); }
+}
+$('#adminIncList').addEventListener('click', async e=>{
+  const b=e.target.closest('button[data-resolve]'); if(!b) return;
+  try{ await api('/api/incidences/'+b.dataset.resolve+'/resolve',{method:'POST', body:JSON.stringify({status:b.dataset.st})}); showOk('Incidencia '+(b.dataset.st==='aprobada'?'aprobada.':'rechazada.')); loadAdminIncidences(); }
+  catch(err){ showErr(err.message); }
+});
+
+/* ---------- ADMIN: concentrado + cuadro ---------- */
+$('#concBtn').addEventListener('click', async ()=>{
+  const start=$('#concStart').value, end=$('#concEnd').value, label=$('#concLabel').value.trim();
+  if(!start||!end) return showErr('Elige el rango de fechas del concentrado.');
+  try{
+    const fname='Attendance JM CREW - '+(label||start)+'.pptx';
+    await downloadBlob('/api/concentrado?start='+start+'&end='+end+'&label='+encodeURIComponent(label), fname);
+    showOk('PowerPoint generado. Revisa tu descarga.');
+  }catch(e){ showErr(e.message); }
+});
+async function loadCuadroPreview(){
+  try{
+    const r=await api('/api/cuadro');
+    $('#cuadroPreview').innerHTML = r.dataUrl ? '<p class="muted">Cuadro de pago actual:</p><img src="'+r.dataUrl+'" alt="Cuadro de pago" style="max-width:100%;border:1px solid var(--line);border-radius:12px">' : '<p class="muted">Aún no hay cuadro de pago subido.</p>';
+  }catch(e){ $('#cuadroPreview').innerHTML=''; }
+}
+$('#cuadroBtn').addEventListener('click', async ()=>{
+  const f=$('#cuadroFile').files[0];
+  if(!f) return showErr('Elige primero la imagen del cuadro de pago.');
+  try{
+    const dataUrl=await processPhotoFile(f);
+    await api('/api/cuadro',{method:'POST', body:JSON.stringify({dataUrl})});
+    showOk('Cuadro de pago guardado. Irá en la primera página del PowerPoint.');
+    loadCuadroPreview();
+  }catch(err){ if(err.message!=='HEIC') showErr(err.message); }
+});
+
+/* ---------- ADMIN: portales ---------- */
+$$('[data-open]').forEach(b=>b.addEventListener('click', ()=>{ window.open(b.dataset.open, '_blank', 'noopener'); }));
+$$('[data-copy]').forEach(b=>b.addEventListener('click', async ()=>{
+  try{ await navigator.clipboard.writeText(b.dataset.copy); showOk('Liga copiada. Pégala en Safari o Chrome.'); }
+  catch(_){ showErr('No se pudo copiar. La liga es: '+b.dataset.copy); }
+}));
+
+/* ---------- ADMIN: respaldo + cambio de contraseña ---------- */
+$('#backupBtn').addEventListener('click', async ()=>{
+  try{ await downloadBlob('/api/backup', 'respaldo-jm-crew-central.json'); showOk('Respaldo descargado.'); }
+  catch(e){ showErr(e.message); }
+});
+$('#changePassForm').addEventListener('submit', async e=>{
+  e.preventDefault();
+  const cur=$('#curPass').value, next=$('#newPass').value, next2=$('#newPass2').value;
+  if(next.length<6) return showErr('La nueva contraseña debe tener al menos 6 caracteres.');
+  if(next!==next2) return showErr('La nueva contraseña y su confirmación no coinciden.');
+  try{
+    await api('/api/admin/change-password',{method:'POST', body:JSON.stringify({current:cur, next})});
+    $('#changePassForm').reset(); showOk('Contraseña de administrador actualizada.');
+  }catch(err){ showErr(err.message); }
+});
+function loadAdminAll(){ setDefaultRanges(); loadEmployees(); loadAttendance(); loadAdminIncidences(); loadCuadroPreview(); }
+
+/* ---------- CREDENCIAL: vista previa HTML ---------- */
+function credPreviewHTML(emp, cred){
+  const photo = cred && cred.photo_key ? '/api/uploads/'+cred.photo_key : null;
+  const front='<div class="cred"><img class="logo" src="assets/ecoflow-logo.png" alt="EcoFlow">'
+    +(photo?'<img class="photo" src="'+photo+'" alt="Foto">':'<div class="photo-ph">Sin foto</div>')
+    +'<div class="cname">'+esc(emp.name||'')+'</div><div class="cpos">'+esc(emp.position||'')+'</div>'
+    +'<div class="cfield"><div class="lbl">NSS</div><div class="val">'+esc((cred&&cred.nss)||'—')+'</div></div>'
+    +'<div class="cfield"><div class="lbl">CURP</div><div class="val">'+esc((cred&&cred.curp)||'—')+'</div></div>'
+    +'<div class="cfield"><div class="lbl">RFC</div><div class="val">'+esc((cred&&cred.rfc)||'—')+'</div></div></div>';
+  const back='<div class="cred back"><h3>DATOS EMPRESA</h3><img class="logo" src="assets/jmcrew-logo.png" alt="JM Crew">'
+    +'<div class="line"><small>EMPRESA</small>JM CREW SAS DE CV</div>'
+    +'<div class="line"><small>RFC</small>JCR 221031 219</div>'
+    +'<div class="line"><small>REPSE</small>227873</div>'
+    +'<div class="line"><small>REG. PAT.</small>C22-37522-10-9</div>'
+    +'<div class="line"><small>TEL. CONT.</small>442 581 0226</div>'
+    +'<div class="line"><small>SITIO WEB</small>www.jmcrew.com.mx</div></div>';
+  return front+back;
+}
+function renderCredPreview(){
+  if(!credEmp) return;
+  const cred={photo_key:credPhotoKey, nss:$('#credNss').value.trim(), curp:$('#credCurp').value.trim().toUpperCase(), rfc:$('#credRfc').value.trim().toUpperCase()};
+  $('#credPreview').innerHTML=credPreviewHTML(credEmp, cred);
+  const hasPhoto=!!credPhotoKey;
+  $('#credFrontBtn').disabled=!hasPhoto; $('#credBackBtn2').disabled=!hasPhoto;
+}
+async function openCredEditor(emp){
+  credEmp=emp; credPhotoKey=null; credPhotoDataUrl=null;
+  $('#credEmpName').textContent=emp.name; $('#credEmpPos').textContent=emp.position||''; $('#credEmpStore').textContent=emp.store||'';
+  $('#credNss').value=''; $('#credCurp').value=''; $('#credRfc').value=''; $('#credPhoto').value='';
+  $('#credStatusLine').textContent='';
+  try{
+    const r=await api('/api/credentials/'+emp.id);
+    if(r.credential){
+      credPhotoKey=r.credential.photo_key||null;
+      $('#credNss').value=r.credential.nss||''; $('#credCurp').value=r.credential.curp||''; $('#credRfc').value=r.credential.rfc||'';
+      $('#credStatusLine').textContent='Credencial '+(r.credential.status==='activa'?'activa':'de baja')+'.';
+      $('#credToggleBtn').textContent=r.credential.status==='activa'?'Dar de baja credencial':'Reactivar credencial';
+    } else {
+      $('#credStatusLine').textContent='Este empleado aún no tiene credencial.';
+      $('#credToggleBtn').textContent='Dar de baja credencial';
+    }
+  }catch(e){ showErr(e.message); }
+  renderCredPreview();
+  $('#adminPanel').classList.add('hidden');
+  $('#credEditor').classList.remove('hidden');
+  window.scrollTo({top:0,behavior:'smooth'});
+}
+$('#credBackBtn').addEventListener('click', ()=>{ $('#credEditor').classList.add('hidden'); $('#adminPanel').classList.remove('hidden'); loadEmployees(); });
+['credNss','credCurp','credRfc'].forEach(id=>$('#'+id).addEventListener('input', renderCredPreview));
+$('#credPhoto').addEventListener('change', async e=>{
+  const f=e.target.files[0]; if(!f) return;
+  try{
+    const dataUrl=await processPhotoFile(f);
+    credPhotoDataUrl=dataUrl;
+    credPhotoKey=await uploadPhoto(dataUrl,'credential');
+    renderCredPreview(); showOk('Foto lista para la credencial. Guarda la credencial para activarla.');
+  }catch(err){ if(err.message!=='HEIC') showErr(err.message); }
+});
+$('#credSaveBtn').addEventListener('click', async ()=>{
+  if(!credEmp) return;
+  if(!credPhotoKey) return showErr('Sube primero la foto de la credencial.');
+  try{
+    await api('/api/credentials',{method:'POST', body:JSON.stringify({
+      employee_id:credEmp.id, photo_key:credPhotoKey,
+      nss:$('#credNss').value.trim(), curp:$('#credCurp').value.trim().toUpperCase(), rfc:$('#credRfc').value.trim().toUpperCase()})});
+    showOk('Credencial guardada y activada.');
+    loadEmployees();
+  }catch(e){ showErr(e.message); }
+});
+$('#credToggleBtn').addEventListener('click', async ()=>{
+  if(!credEmp) return;
+  const toBaja=$('#credToggleBtn').textContent.indexOf('baja')>=0;
+  try{
+    await api('/api/credentials/'+credEmp.id+'/status',{method:'POST', body:JSON.stringify({status: toBaja?'baja':'activa'})});
+    showOk(toBaja?'Credencial dada de baja.':'Credencial reactivada.');
+    openCredEditor(credEmp);
+  }catch(e){ showErr(e.message); }
+});
+
+/* ---------- CREDENCIAL: PNG 945x1605 ---------- */
+function loadImage(src){ return new Promise((res,rej)=>{ const i=new Image(); i.crossOrigin='anonymous'; i.onload=()=>res(i); i.onerror=()=>rej(new Error('No se pudo cargar una imagen de la credencial.')); i.src=src; }); }
+async function drawCredCanvas(side){
+  const W=945, H=1605;
+  const c=document.createElement('canvas'); c.width=W; c.height=H;
+  const x=c.getContext('2d');
+  x.fillStyle='#000'; x.fillRect(0,0,W,H);
+  x.fillStyle='#fff'; x.textAlign='center';
+  if(side==='frente'){
+    try{ const logo=await loadImage('assets/ecoflow-logo.png');
+      const lw=Math.min(560, logo.naturalWidth*(130/logo.naturalHeight));
+      x.fillStyle='#fff'; roundRect(x, (W-lw)/2-20, 50, lw+40, 170, 20); x.fill();
+      x.drawImage(logo, (W-lw)/2, 70, lw, lw*(logo.naturalHeight/logo.naturalWidth));
+    }catch(_){}
+    // photo oval
+    const cy=480;
+    if(credPhotoKey){
+      const photo=await loadImage('/api/uploads/'+credPhotoKey);
+      x.save(); x.beginPath(); x.ellipse(W/2, cy, 210, 265, 0, 0, Math.PI*2); x.clip();
+      const s=Math.max(420/photo.naturalWidth, 530/photo.naturalHeight);
+      x.drawImage(photo, W/2-photo.naturalWidth*s/2, cy-photo.naturalHeight*s/2, photo.naturalWidth*s, photo.naturalHeight*s);
+      x.restore();
+      x.strokeStyle='#fff'; x.lineWidth=8; x.beginPath(); x.ellipse(W/2, cy, 210, 265, 0, 0, Math.PI*2); x.stroke();
+    }
+    let y=830;
+    x.font='800 58px Arial, sans-serif'; wrapText(x, (credEmp.name||'').toUpperCase(), W/2, y, 820, 66); y+=150;
+    x.font='400 44px Arial, sans-serif'; x.fillStyle='#e5e7eb'; wrapText(x, credEmp.position||'', W/2, y, 820, 52); y+=110; x.fillStyle='#fff';
+    [['NSS',$('#credNss').value.trim()],['CURP',$('#credCurp').value.trim().toUpperCase()],['RFC',$('#credRfc').value.trim().toUpperCase()]].forEach(([lbl,val])=>{
+      y+=30; x.font='400 26px Arial, sans-serif'; x.fillStyle='#9ca3af'; x.fillText(lbl, W/2, y); y+=52;
+      x.font='700 46px Arial, sans-serif'; x.fillStyle='#fff'; x.fillText(val||'—', W/2, y); y+=80;
+    });
+  } else {
+    let y=90;
+    x.font='800 52px Arial, sans-serif'; x.fillText('DATOS EMPRESA', W/2, y); y+=40;
+    x.fillStyle='#444'; x.fillRect(80, y, W-160, 3); y+=110;
+    try{ const logo=await loadImage('assets/jmcrew-logo.png');
+      const lw=Math.min(520, logo.naturalWidth*(140/logo.naturalHeight));
+      x.fillStyle='#fff'; roundRect(x, (W-lw)/2-20, y-20, lw+40, 180, 20); x.fill();
+      x.drawImage(logo, (W-lw)/2, y, lw, lw*(logo.naturalHeight/logo.naturalWidth));
+    }catch(_){}
+    y+=260; x.textAlign='left';
+    [['EMPRESA','JM CREW SAS DE CV'],['RFC','JCR 221031 219'],['REPSE','227873'],['REG. PAT.','C22-37522-10-9'],['TEL. CONT.','442 581 0226'],['SITIO WEB','www.jmcrew.com.mx']].forEach(([lbl,val])=>{
+      x.font='400 26px Arial, sans-serif'; x.fillStyle='#9ca3af'; x.fillText(lbl, 110, y); y+=50;
+      x.font='700 46px Arial, sans-serif'; x.fillStyle='#fff'; x.fillText(val, 110, y); y+=110;
+    });
+  }
+  return c;
+}
+function roundRect(x, px, py, w, h, r){ x.beginPath(); x.moveTo(px+r,py); x.arcTo(px+w,py,px+w,py+h,r); x.arcTo(px+w,py+h,px,py+h,r); x.arcTo(px,py+h,px,py,r); x.arcTo(px,py,px+w,py,r); x.closePath(); }
+function wrapText(x, text, cx, y, maxW, lh){
+  const words=String(text).split(' '); let line='', yy=y;
+  for(const w of words){ const t=line?line+' '+w:w; if(x.measureText(t).width>maxW && line){ x.fillText(line, cx, yy); line=w; yy+=lh; } else line=t; }
+  if(line) x.fillText(line, cx, yy);
+  return yy;
+}
+function downloadCanvas(canvas, filename){
+  canvas.toBlob(b=>{
+    if(!b){ showErr('No se pudo generar el PNG.'); return; }
+    const url=URL.createObjectURL(b);
+    const a=document.createElement('a'); a.href=url; a.download=filename; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url), 5000);
+  }, 'image/png');
+}
+function credFileName(side){
+  const slug=(credEmp.name||'empleado').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'')||'empleado';
+  return 'credencial-'+slug+'-'+side+'.png';
+}
+$('#credFrontBtn').addEventListener('click', async ()=>{ try{ downloadCanvas(await drawCredCanvas('frente'), credFileName('frente')); }catch(e){ showErr(e.message); } });
+$('#credBackBtn2').addEventListener('click', async ()=>{ try{ downloadCanvas(await drawCredCanvas('reverso'), credFileName('reverso')); }catch(e){ showErr(e.message); } });
+
+/* ---------- EMPLEADO ---------- */
+async function loadEmployeeMe(){
+  try{ const r=await api('/api/employees/me'); me=r.employee; showScreen('employee'); renderEmployee(); }
+  catch(e){ logout(false); showErr(e.message); }
+}
+async function renderEmployee(){
+  if(!me){ await loadEmployeeMe(); return; }
+  $('#empWelcome').textContent='Hola, '+(me.name||'');
+  $('#empStoreLine').textContent=(me.position||'')+' · '+(me.store||'');
+  loadTodayStatus(); loadMyIncidences(); loadMyCredential();
+}
+async function loadTodayStatus(){
+  try{
+    const r=await api('/api/attendance?start='+todayStr()+'&end='+todayStr());
+    const days=r.days||[];
+    const box=$('#todayStatus');
+    if(!days.length){ box.innerHTML='<p class="muted">Hoy aún no tienes registro. Haz tu check-in al llegar a la tienda.</p>'; return; }
+    const d=days[0];
+    box.innerHTML='<div class="banner info">Hoy ('+fmtDate(d.date)+'): '
+      +(d.kind==='descanso'?'Día de descanso.':d.kind==='capacitacion'?'Capacitación.':'')
+      +(d.checkin_time?' Check-in: <strong>'+esc(d.checkin_time)+'</strong>.':'')
+      +(d.checkout_time?' Check-out: <strong>'+esc(d.checkout_time)+'</strong>.':' Sin check-out todavía.')
+      +'</div>';
+  }catch(e){ /* no bloquea el resto */ }
+}
+async function doCheck(kind){
+  const input = kind==='checkin' ? $('#checkinFile') : $('#checkoutFile');
+  input.value='';
+  input.onchange=async ()=>{
+    const f=input.files[0]; if(!f) return;
+    try{
+      showOk('Obteniendo tu ubicación…');
+      const loc=await getLocation();
+      const dataUrl=await processPhotoFile(f);
+      const key=await uploadPhoto(dataUrl, kind);
+      const path = kind==='checkin' ? '/api/attendance/checkin' : '/api/attendance/checkout';
+      const r=await api(path,{method:'POST', body:JSON.stringify({employee_id:me.id, date:todayStr(), photo_key:key, lat:loc.lat, lng:loc.lng})});
+      const t = kind==='checkin' ? (r.day&&r.day.checkin_time) : (r.day&&r.day.checkout_time);
+      showOk((kind==='checkin'?'Check-in registrado':'Check-out registrado')+(t?' a las '+t+' (hora del servidor).':''));
+      loadTodayStatus();
+    }catch(err){ if(err.message!=='HEIC') showErr(err.message); }
+  };
+  input.click();
+}
+$('#checkinBtn').addEventListener('click', ()=>doCheck('checkin'));
+$('#checkoutBtn').addEventListener('click', ()=>doCheck('checkout'));
+async function doSpecial(kind){
+  try{
+    const locNote=$('#specialNote').value.trim();
+    await api('/api/attendance/special',{method:'POST', body:JSON.stringify({employee_id:me.id, date:todayStr(), kind, note:locNote})});
+    showOk(kind==='descanso'?'Hoy quedó marcado como día de descanso.':'Hoy quedó marcado como capacitación.');
+    $('#specialNote').value=''; loadTodayStatus();
+  }catch(e){ showErr(e.message); }
+}
+$('#descansoBtn').addEventListener('click', ()=>doSpecial('descanso'));
+$('#capacitacionBtn').addEventListener('click', ()=>doSpecial('capacitacion'));
+$('#incForm').addEventListener('submit', async e=>{
+  e.preventDefault();
+  try{
+    await api('/api/incidences',{method:'POST', body:JSON.stringify({
+      employee_id:me.id, type:$('#incType').value, start_date:$('#incStart').value, end_date:$('#incEnd').value, detail:$('#incDetail').value.trim()})});
+    $('#incForm').reset(); showOk('Incidencia enviada. El administrador la revisará.'); loadMyIncidences();
+  }catch(err){ showErr(err.message); }
+});
+async function loadMyIncidences(){
+  try{
+    const r=await api('/api/incidences');
+    const list=r.incidences||[];
+    const box=$('#myIncList');
+    if(!list.length){ box.innerHTML='<div class="empty"><p>Aún no tienes incidencias.</p></div>'; return; }
+    box.innerHTML=list.map(i=>'<div class="emp"><strong>'+esc(INC_LABELS[i.type]||i.type)+'</strong> &middot; '+fmtDate(i.start_date)+' al '+fmtDate(i.end_date)
+      +'<br><span class="badge '+(i.status==='aprobada'?'activo':i.status==='rechazada'?'baja':'pendiente')+'">'+esc(INC_STATUS[i.status]||i.status)+'</span>'
+      +(i.detail?'<div class="muted">'+esc(i.detail)+'</div>':'')+'</div>').join('');
+  }catch(e){ /* no bloquea */ }
+}
+async function loadMyCredential(){
+  const box=$('#myCred');
+  try{
+    const r=await api('/api/credentials/'+me.id);
+    if(!r.credential || r.credential.status!=='activa'){
+      box.innerHTML='<div class="empty"><p>Aún no tienes credencial activa.<br>Pídela al administrador.</p></div>'; return;
+    }
+    box.innerHTML='<div class="cred-wrap">'+credPreviewHTML(me, r.credential)+'</div>';
+  }catch(e){ box.innerHTML='<p class="muted">No se pudo cargar tu credencial.</p>'; }
+}
+
+/* ---------- inicio ---------- */
+init();
