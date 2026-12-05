@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS attendance (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   employee_id INTEGER NOT NULL, date TEXT NOT NULL,
   kind TEXT DEFAULT 'trabajo',
+  store_chain TEXT DEFAULT '', store_name TEXT DEFAULT '',
   checkin_time TEXT, checkout_time TEXT,
   checkin_photo_key TEXT, checkout_photo_key TEXT,
   checkin_lat REAL, checkin_lng REAL, checkout_lat REAL, checkout_lng REAL,
@@ -93,13 +94,40 @@ CREATE TABLE IF NOT EXISTS credentials (
   status TEXT DEFAULT 'activa', updated_at TEXT
 );
 CREATE TABLE IF NOT EXISTS assets (key TEXT PRIMARY KEY, data TEXT NOT NULL, kind TEXT DEFAULT '', created_at TEXT);
+-- Inventarios (solo productos EcoFlow)
+CREATE TABLE IF NOT EXISTS inventory_products (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL, sku TEXT DEFAULT '', store TEXT DEFAULT '',
+  quantity INTEGER NOT NULL DEFAULT 0, min_stock INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT, updated_at TEXT
+);
+CREATE TABLE IF NOT EXISTS inventory_movements (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  product_id INTEGER NOT NULL, type TEXT NOT NULL,
+  quantity INTEGER NOT NULL, date TEXT NOT NULL,
+  note TEXT DEFAULT '', by_name TEXT DEFAULT '', created_at TEXT
+);
 `;
 const SCHEMA_PG = SCHEMA_SQLITE
   .replace(/INTEGER PRIMARY KEY AUTOINCREMENT/g, 'SERIAL PRIMARY KEY')
   .replace(/PRAGMA journal_mode = WAL;/g, '');
 
+async function ensureColumn(table, col, def) {
+  if (usePg) {
+    // Postgres sí soporta ADD COLUMN IF NOT EXISTS
+    await db.exec(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${col} ${def}`);
+  } else {
+    // El SQLite incluido no soporta IF NOT EXISTS: revisar PRAGMA primero
+    const cols = await db.all(`PRAGMA table_info(${table})`);
+    if (!cols.some(c => c.name === col)) await db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
+  }
+}
+
 async function initDb() {
   await db.exec(usePg ? SCHEMA_PG : SCHEMA_SQLITE);
+  // Migración: tienda elegida en el check-in (bases ya creadas antes de esta columna)
+  await ensureColumn('attendance', 'store_chain', "TEXT DEFAULT ''");
+  await ensureColumn('attendance', 'store_name', "TEXT DEFAULT ''");
 }
 
 // ---------------------------------------------------------------- helpers
@@ -316,10 +344,13 @@ app.get('/api/uploads/:key', async (req, res) => {
 
 // ---------------------------------------------------------------- attendance
 app.post('/api/attendance/checkin', auth, async (req, res) => {
-  const { employee_id, date, photo_key, lat, lng } = req.body || {};
+  const { employee_id, date, photo_key, lat, lng, store_chain = '', store_name = '' } = req.body || {};
   const empId = Number(employee_id);
   if (req.session.role !== 'admin' && req.session.employee_id !== empId) return sendErr(res, 403, 'Solo puedes registrar tu propia entrada');
   if (!date || !photo_key || lat == null || lng == null) return sendErr(res, 400, 'Faltan datos: foto y ubicación son obligatorias');
+  if (!String(store_chain).trim() || !String(store_name).trim()) return sendErr(res, 400, 'Elige la tienda (Office Depot o Sam\'s Club) en la que te presentas hoy');
+  const chain = String(store_chain).trim(), sname = String(store_name).trim();
+  if (!['Office Depot', "Sam's Club"].includes(chain)) return sendErr(res, 400, 'La tienda debe ser Office Depot o Sam\'s Club');
   const e = await db.get('SELECT * FROM employees WHERE id = ?', [empId]);
   if (!e || e.status !== 'activo') return sendErr(res, 400, 'Empleado no activo');
   const photo = await db.get('SELECT key FROM assets WHERE key = ?', [photo_key]);
@@ -331,16 +362,16 @@ app.post('/api/attendance/checkin', auth, async (req, res) => {
   }
   const t = nowMX();
   if (existing) {
-    await db.run('UPDATE attendance SET checkin_time = ?, checkin_photo_key = ?, checkin_lat = ?, checkin_lng = ? WHERE id = ?', [t.time, photo_key, Number(lat), Number(lng), existing.id]);
+    await db.run('UPDATE attendance SET store_chain = ?, store_name = ?, checkin_time = ?, checkin_photo_key = ?, checkin_lat = ?, checkin_lng = ? WHERE id = ?', [chain, sname, t.time, photo_key, Number(lat), Number(lng), existing.id]);
   } else {
-    await db.run('INSERT INTO attendance (employee_id, date, kind, checkin_time, checkin_photo_key, checkin_lat, checkin_lng) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      [empId, date, 'trabajo', t.time, photo_key, Number(lat), Number(lng)]);
+    await db.run('INSERT INTO attendance (employee_id, date, kind, store_chain, store_name, checkin_time, checkin_photo_key, checkin_lat, checkin_lng) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [empId, date, 'trabajo', chain, sname, t.time, photo_key, Number(lat), Number(lng)]);
   }
   res.json({ ok: true, time: t.time, date: t.date });
 });
 
 app.post('/api/attendance/checkout', auth, async (req, res) => {
-  const { employee_id, date, photo_key, lat, lng } = req.body || {};
+  const { employee_id, date, photo_key, lat, lng, store_chain = '', store_name = '' } = req.body || {};
   const empId = Number(employee_id);
   if (req.session.role !== 'admin' && req.session.employee_id !== empId) return sendErr(res, 403, 'Solo puedes registrar tu propia salida');
   if (!date || !photo_key || lat == null || lng == null) return sendErr(res, 400, 'Faltan datos: foto y ubicación son obligatorias');
@@ -350,7 +381,13 @@ app.post('/api/attendance/checkout', auth, async (req, res) => {
   const photo = await db.get('SELECT key FROM assets WHERE key = ?', [photo_key]);
   if (!photo) return sendErr(res, 400, 'La foto no se guardó, vuelve a subirla');
   const t = nowMX();
-  await db.run('UPDATE attendance SET checkout_time = ?, checkout_photo_key = ?, checkout_lat = ?, checkout_lng = ? WHERE id = ?', [t.time, photo_key, Number(lat), Number(lng), existing.id]);
+  const chain = String(store_chain || '').trim(), sname = String(store_name || '').trim();
+  if (chain && sname) {
+    if (!['Office Depot', "Sam's Club"].includes(chain)) return sendErr(res, 400, 'La tienda debe ser Office Depot o Sam\'s Club');
+    await db.run('UPDATE attendance SET store_chain = ?, store_name = ?, checkout_time = ?, checkout_photo_key = ?, checkout_lat = ?, checkout_lng = ? WHERE id = ?', [chain, sname, t.time, photo_key, Number(lat), Number(lng), existing.id]);
+  } else {
+    await db.run('UPDATE attendance SET checkout_time = ?, checkout_photo_key = ?, checkout_lat = ?, checkout_lng = ? WHERE id = ?', [t.time, photo_key, Number(lat), Number(lng), existing.id]);
+  }
   res.json({ ok: true, time: t.time, date: t.date });
 });
 
@@ -448,6 +485,73 @@ app.post('/api/credentials/:employee_id/status', auth, needAdmin, async (req, re
   res.json({ ok: true });
 });
 
+// ---------------------------------------------------------------- inventarios (solo productos EcoFlow, solo admin)
+app.get('/api/inventory', auth, needAdmin, async (req, res) => {
+  const products = await db.all('SELECT * FROM inventory_products ORDER BY store, name');
+  res.json({ products });
+});
+
+app.post('/api/inventory/products', auth, needAdmin, async (req, res) => {
+  const { name, sku = '', store = '', quantity = 0, min_stock = 0 } = req.body || {};
+  if (!name || !String(name).trim()) return sendErr(res, 400, 'El nombre del producto es obligatorio');
+  if (!store || !String(store).trim()) return sendErr(res, 400, 'La tienda es obligatoria');
+  const qty = Math.max(0, Math.floor(Number(quantity) || 0));
+  const r = await db.run(
+    'INSERT INTO inventory_products (name, sku, store, quantity, min_stock, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id',
+    [String(name).trim(), String(sku || '').trim(), String(store).trim(), qty, Math.max(0, Math.floor(Number(min_stock) || 0)), isoNow(), isoNow()]);
+  const product = await db.get('SELECT * FROM inventory_products WHERE id = ?', [r.lastID]);
+  if (qty > 0) {
+    await db.run('INSERT INTO inventory_movements (product_id, type, quantity, date, note, by_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [product.id, 'entrada', qty, nowMX().date, 'Stock inicial', '', isoNow()]);
+  }
+  res.json({ ok: true, product });
+});
+
+app.put('/api/inventory/products/:id', auth, needAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  const p = await db.get('SELECT * FROM inventory_products WHERE id = ?', [id]);
+  if (!p) return sendErr(res, 404, 'Producto no encontrado');
+  const { name, sku, store, min_stock } = req.body || {};
+  await db.run('UPDATE inventory_products SET name = ?, sku = ?, store = ?, min_stock = ?, updated_at = ? WHERE id = ?',
+    [name ?? p.name, sku ?? p.sku, store ?? p.store, min_stock == null ? p.min_stock : Math.max(0, Math.floor(Number(min_stock) || 0)), isoNow(), id]);
+  res.json({ ok: true, product: await db.get('SELECT * FROM inventory_products WHERE id = ?', [id]) });
+});
+
+app.delete('/api/inventory/products/:id', auth, needAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  await db.run('DELETE FROM inventory_movements WHERE product_id = ?', [id]);
+  await db.run('DELETE FROM inventory_products WHERE id = ?', [id]);
+  res.json({ ok: true });
+});
+
+app.get('/api/inventory/movements', auth, needAdmin, async (req, res) => {
+  const { product_id, limit } = req.query;
+  let sql = `SELECT m.*, p.name AS product_name, p.store AS store FROM inventory_movements m JOIN inventory_products p ON p.id = m.product_id WHERE 1=1`;
+  const params = [];
+  if (product_id) { sql += ' AND m.product_id = ?'; params.push(Number(product_id)); }
+  sql += ' ORDER BY m.date DESC, m.id DESC';
+  const n = Math.min(200, Math.max(1, Number(limit) || 100));
+  const rows = await db.all(sql, params);
+  res.json({ movements: rows.slice(0, n) });
+});
+
+app.post('/api/inventory/movements', auth, needAdmin, async (req, res) => {
+  const { product_id, type, quantity, date, note = '', by_name = '' } = req.body || {};
+  const pid = Number(product_id);
+  if (!['entrada', 'salida'].includes(type)) return sendErr(res, 400, 'El movimiento debe ser entrada o salida');
+  const qty = Math.floor(Number(quantity) || 0);
+  if (qty <= 0) return sendErr(res, 400, 'La cantidad debe ser mayor que cero');
+  const p = await db.get('SELECT * FROM inventory_products WHERE id = ?', [pid]);
+  if (!p) return sendErr(res, 404, 'Producto no encontrado');
+  if (type === 'salida' && qty > p.quantity) return sendErr(res, 400, `No hay suficiente stock. Disponible: ${p.quantity}`);
+  const d = date || nowMX().date;
+  await db.run('INSERT INTO inventory_movements (product_id, type, quantity, date, note, by_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    [pid, type, qty, d, String(note || ''), String(by_name || ''), isoNow()]);
+  const delta = type === 'entrada' ? qty : -qty;
+  await db.run('UPDATE inventory_products SET quantity = quantity + ?, updated_at = ? WHERE id = ?', [delta, isoNow(), pid]);
+  res.json({ ok: true, product: await db.get('SELECT * FROM inventory_products WHERE id = ?', [pid]) });
+});
+
 // ---------------------------------------------------------------- cuadro de pago / comprobantes
 app.post('/api/cuadro', auth, needAdmin, async (req, res) => {
   const { dataUrl } = req.body || {};
@@ -497,14 +601,64 @@ app.get('/api/concentrado', auth, needAdmin, async (req, res) => {
     const meses = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
     return `${Number(day)} de ${meses[Number(m) - 1]} de ${y}`;
   };
+  // Tienda del día: la elegida en el check-in; si es un registro viejo sin tienda,
+  // se usa la tienda asignada al empleado (que ya puede venir como "Sam's Club X").
+  const storeLine = (d, fallbackStore) => {
+    if (d.store_chain && d.store_name) return `Tienda ${d.store_chain} ${d.store_name}`;
+    const fb = String(fallbackStore || '').trim();
+    if (!fb) return 'Tienda';
+    if (/^(Office Depot|Sam's Club|Sams Club)\b/i.test(fb)) return `Tienda ${fb}`;
+    return `Tienda Sam's Club ${fb}`;
+  };
   const imgData = async (key) => {
     if (!key) return null;
     const row = await db.get('SELECT data FROM assets WHERE key = ?', [key]);
     return row ? row.data : null;
   };
+  // Dimensiones reales de la imagen (sin confiar en la etiqueta) para no estirarla
+  function imageDims(dataUrl) {
+    const m = /^data:image\/[a-zA-Z0-9.+-]+;base64,(.+)$/.exec(dataUrl || '');
+    if (!m) return null;
+    const b = Buffer.from(m[1], 'base64');
+    try {
+      if (b[0] === 0x89 && b[1] === 0x50) return { w: b.readUInt32BE(16), h: b.readUInt32BE(20) }; // PNG
+      if (b[0] === 0x47 && b[1] === 0x49) return { w: b.readUInt16LE(6), h: b.readUInt16LE(8) }; // GIF
+      if (b[0] === 0xff && b[1] === 0xd8) { // JPEG: buscar marcador SOF
+        let i = 2;
+        while (i + 9 < b.length) {
+          if (b[i] !== 0xff) { i++; continue; }
+          const marker = b[i + 1];
+          if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+            return { w: b.readUInt16BE(i + 7), h: b.readUInt16BE(i + 5) };
+          }
+          const len = b.readUInt16BE(i + 2);
+          i += 2 + len;
+        }
+        return null;
+      }
+      if (b.toString('ascii', 0, 4) === 'RIFF' && b.toString('ascii', 8, 12) === 'WEBP') {
+        if (b.toString('ascii', 12, 16) === 'VP8L') return { w: (b.readUInt16LE(21) & 0x3fff) + 1, h: (b.readUInt16LE(23) & 0x3fff) + 1 };
+        if (b.toString('ascii', 12, 16) === 'VP8X') return { w: b.readUIntLE(24, 3) + 1, h: b.readUIntLE(27, 3) + 1 };
+        if (b.toString('ascii', 12, 15) === 'VP8') return { w: b.readUInt16LE(26), h: b.readUInt16LE(28) };
+        return null;
+      }
+    } catch { return null; }
+    return null;
+  }
   const addPhoto = (slide, dataUrl, x, y, w, h) => {
     if (!dataUrl) return false;
-    try { slide.addImage({ data: dataUrl, x, y, w, h, sizing: { type: 'contain', w, h } }); return true; }
+    try {
+      // Ajustar a la caja conservando la proporción real (sin estirar ni recortar),
+      // centrada en la caja. pptxgenjs `sizing: contain` estiraba la imagen a la caja.
+      let iw = w, ih = h;
+      const d = imageDims(dataUrl);
+      if (d && d.w > 0 && d.h > 0) {
+        const s = Math.min(w / d.w, h / d.h);
+        iw = d.w * s; ih = d.h * s;
+      }
+      slide.addImage({ data: dataUrl, x: x + (w - iw) / 2, y: y + (h - ih) / 2, w: iw, h: ih });
+      return true;
+    }
     catch { return false; }
   };
 
@@ -531,7 +685,7 @@ app.get('/api/concentrado', auth, needAdmin, async (req, res) => {
     for (const d of emp.days) {
       const s = pptx.addSlide();
       s.addText(`${fmtDate(d.date)} – ${emp.name}`, { x: 0.6, y: 0.3, w: 12.1, h: 0.6, fontSize: 24, bold: true });
-      s.addText(`Tienda Sam's Club ${emp.store || ''}`, { x: 0.6, y: 0.95, w: 12.1, h: 0.5, fontSize: 18, color: '444444' });
+      s.addText(storeLine(d, emp.store), { x: 0.6, y: 0.95, w: 12.1, h: 0.5, fontSize: 18, color: '444444' });
       if (d.kind === 'descanso') {
         s.addText('Dia de descanso', { x: 0.6, y: 2.5, w: 12.1, h: 1, fontSize: 32, bold: true, color: '2266AA' });
       } else if (d.kind === 'capacitacion') {
@@ -572,10 +726,12 @@ app.get('/api/backup', auth, needAdmin, async (req, res) => {
   const attendance = await db.all('SELECT * FROM attendance ORDER BY date, employee_id');
   const incidences = await db.all('SELECT * FROM incidences ORDER BY id');
   const credentials = await db.all('SELECT * FROM credentials ORDER BY employee_id');
+  const inventory_products = await db.all('SELECT * FROM inventory_products ORDER BY id');
+  const inventory_movements = await db.all('SELECT * FROM inventory_movements ORDER BY id');
   const assets = await db.all("SELECT key, data, kind FROM assets WHERE kind IN ('cuadro', 'comprobante')");
   res.set('Content-Type', 'application/json');
   res.set('Content-Disposition', 'attachment; filename="jm-crew-central-backup-v1.json"');
-  res.json({ format: 'jm-crew-central-backup-v1', exported_at: isoNow(), employees, attendance, incidences, credentials, assets });
+  res.json({ format: 'jm-crew-central-backup-v1', exported_at: isoNow(), employees, attendance, incidences, credentials, inventory_products, inventory_movements, assets });
 });
 
 // ---------------------------------------------------------------- SPA fallback + start
