@@ -224,14 +224,21 @@ function renderEmployees(){
       +'<button class="btn small ghost" type="button" data-newcode="'+e.id+'">Nuevo código</button>'
       +'<button class="btn small ghost" type="button" data-comprobante="'+e.id+'">Comprobante</button>'
       +'<button class="btn small teal" type="button" data-cred="'+e.id+'">Credencial</button>'
+      +'<button class="btn small red" type="button" data-del-emp="'+e.id+'">Eliminar</button>'
       +'</div></div>';
   }).join('');
 }
 $('#empList').addEventListener('click', async e=>{
   const b=e.target.closest('button'); if(!b) return;
   if(b.dataset.copyCode){ try{ await navigator.clipboard.writeText(b.dataset.copyCode); showOk('Código copiado.'); }catch(_){ showErr('No se pudo copiar el código. Cópialo manualmente.'); } return; }
-  const id=b.dataset.edit||b.dataset.status||b.dataset.newcode||b.dataset.comprobante||b.dataset.cred;
+  const id=b.dataset.edit||b.dataset.status||b.dataset.newcode||b.dataset.comprobante||b.dataset.cred||b.dataset.delEmp;
   const emp=employees.find(x=>String(x.id)===String(id)); if(!emp) return;
+  if(b.dataset.delEmp){
+    if(!confirm('¿Eliminar a '+emp.name+' y TODOS sus registros (asistencias, credencial, incidencias y comprobante)? Esta acción no se puede deshacer.')) return;
+    try{ await api('/api/employees/'+emp.id,{method:'DELETE'}); showOk('Empleado eliminado con todos sus registros.'); loadEmployees(); }
+    catch(err){ showErr(err.message); }
+    return;
+  }
   if(b.dataset.edit){
     $('#fEditId').value=emp.id; $('#fName').value=emp.name||''; $('#fPosition').value=emp.position||'';
     $('#fStore').value=emp.store||''; $('#fStart').value=emp.start_date||'';
