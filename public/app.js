@@ -505,19 +505,20 @@ function loadAdminAll(){ setDefaultRanges(); loadEmployees(); loadAttendance(); 
 /* ---------- CREDENCIAL: vista previa HTML ---------- */
 function credPreviewHTML(emp, cred){
   const photo = cred && cred.photo_key ? '/api/uploads/'+cred.photo_key : null;
-  const front='<div class="cred"><img class="logo" src="assets/ecoflow-logo.png" alt="EcoFlow">'
+  const front='<div class="cred"><img class="logo eco" src="assets/ecoflow-logo-blanco.png" alt="EcoFlow">'
     +(photo?'<img class="photo" src="'+photo+'" alt="Foto">':'<div class="photo-ph">Sin foto</div>')
-    +'<div class="cname">'+esc(emp.name||'')+'</div><div class="cpos">'+esc(emp.position||'')+'</div>'
-    +'<div class="cfield"><div class="lbl">NSS</div><div class="val">'+esc((cred&&cred.nss)||'—')+'</div></div>'
-    +'<div class="cfield"><div class="lbl">CURP</div><div class="val">'+esc((cred&&cred.curp)||'—')+'</div></div>'
-    +'<div class="cfield"><div class="lbl">RFC</div><div class="val">'+esc((cred&&cred.rfc)||'—')+'</div></div></div>';
+    +'<div class="cname">'+esc(emp.name||'')+'</div><div class="cpos">'+esc((emp.position||'').toUpperCase())+'</div>'
+    +'<div class="cfields">'
+    +'<div class="cfield">NSS - '+esc((cred&&cred.nss)||'—')+'</div>'
+    +'<div class="cfield">CURP - '+esc((cred&&cred.curp)||'—')+'</div>'
+    +'<div class="cfield">RFC - '+esc((cred&&cred.rfc)||'—')+'</div></div></div>';
   const back='<div class="cred back"><h3>DATOS EMPRESA</h3><img class="logo" src="assets/jmcrew-logo-blanco.png" alt="JM Crew">'
-    +'<div class="line"><small>EMPRESA</small>JM CREW SAS DE CV</div>'
-    +'<div class="line"><small>RFC</small>JCR 221031 219</div>'
-    +'<div class="line"><small>REPSE</small>227873</div>'
-    +'<div class="line"><small>REG. PAT.</small>C22-37522-10-9</div>'
-    +'<div class="line"><small>TEL. CONT.</small>442 581 0226</div>'
-    +'<div class="line"><small>SITIO WEB</small>www.jmcrew.com.mx</div></div>';
+    +'<div class="line company">JM CREW SAS DE CV</div>'
+    +'<div class="line">RFC JCR-221031-219</div>'
+    +'<div class="line">REPSE 227873</div>'
+    +'<div class="line">REG. PAT. C22-37522-10-9</div>'
+    +'<div class="line">TEL. CONT. 442 581 0226</div>'
+    +'<div class="line">www.jmcrew.com.mx</div></div>';
   return front+back;
 }
 function renderCredPreview(){
@@ -590,43 +591,41 @@ async function drawCredCanvas(side){
   x.fillStyle='#000'; x.fillRect(0,0,W,H);
   x.fillStyle='#fff'; x.textAlign='center';
   if(side==='frente'){
-    try{ const logo=await loadImage('assets/ecoflow-logo.png');
-      const lw=Math.min(560, logo.naturalWidth*(130/logo.naturalHeight));
-      x.fillStyle='#fff'; roundRect(x, (W-lw)/2-20, 50, lw+40, 170, 20); x.fill();
-      x.drawImage(logo, (W-lw)/2, 70, lw, lw*(logo.naturalHeight/logo.naturalWidth));
+    try{ const logo=await loadImage('assets/ecoflow-logo-blanco.png');
+      const lw=Math.min(520, logo.naturalWidth);
+      const lh=lw*(logo.naturalHeight/logo.naturalWidth);
+      x.drawImage(logo, (W-lw)/2, 60, lw, lh);
     }catch(_){}
-    // photo oval
-    const cy=480;
+    // foto en círculo, como la credencial de referencia
+    const cy=490, R=210;
     if(credPhotoKey){
       const photo=await loadImage('/api/uploads/'+credPhotoKey);
-      x.save(); x.beginPath(); x.ellipse(W/2, cy, 210, 265, 0, 0, Math.PI*2); x.clip();
-      const s=Math.max(420/photo.naturalWidth, 530/photo.naturalHeight);
+      x.save(); x.beginPath(); x.arc(W/2, cy, R, 0, Math.PI*2); x.clip();
+      const s=Math.max((R*2)/photo.naturalWidth, (R*2)/photo.naturalHeight);
       x.drawImage(photo, W/2-photo.naturalWidth*s/2, cy-photo.naturalHeight*s/2, photo.naturalWidth*s, photo.naturalHeight*s);
       x.restore();
-      x.strokeStyle='#fff'; x.lineWidth=8; x.beginPath(); x.ellipse(W/2, cy, 210, 265, 0, 0, Math.PI*2); x.stroke();
+      x.strokeStyle='#fff'; x.lineWidth=6; x.beginPath(); x.arc(W/2, cy, R, 0, Math.PI*2); x.stroke();
     }
-    let y=830;
+    let y=820;
     x.font='800 58px Arial, sans-serif'; wrapText(x, (credEmp.name||'').toUpperCase(), W/2, y, 820, 66); y+=150;
-    x.font='400 44px Arial, sans-serif'; x.fillStyle='#e5e7eb'; wrapText(x, credEmp.position||'', W/2, y, 820, 52); y+=110; x.fillStyle='#fff';
+    x.font='700 44px Arial, sans-serif'; x.fillStyle='#e5e7eb'; wrapText(x, (credEmp.position||'').toUpperCase(), W/2, y, 820, 52); y+=110; x.fillStyle='#fff';
     [['NSS',$('#credNss').value.trim()],['CURP',$('#credCurp').value.trim().toUpperCase()],['RFC',$('#credRfc').value.trim().toUpperCase()]].forEach(([lbl,val])=>{
-      y+=30; x.font='400 26px Arial, sans-serif'; x.fillStyle='#9ca3af'; x.fillText(lbl, W/2, y); y+=52;
-      x.font='700 46px Arial, sans-serif'; x.fillStyle='#fff'; x.fillText(val||'—', W/2, y); y+=80;
+      x.font='700 42px Arial, sans-serif'; x.fillStyle='#fff'; x.fillText(lbl+' - '+(val||'—'), W/2, y); y+=88;
     });
   } else {
     let y=90;
     x.font='800 52px Arial, sans-serif'; x.fillText('DATOS EMPRESA', W/2, y); y+=40;
     x.fillStyle='#444'; x.fillRect(80, y, W-160, 3); y+=110;
     try{ const logo=await loadImage('assets/jmcrew-logo-blanco.png');
-      const lw=Math.min(400, logo.naturalWidth);
+      const lw=Math.min(480, logo.naturalWidth);
       const lh=lw*(logo.naturalHeight/logo.naturalWidth);
       x.drawImage(logo, (W-lw)/2, y, lw, lh);
-      y+=lh+70;
+      y+=lh+80;
     }catch(_){ y+=60; }
     x.textAlign='center';
-    [['EMPRESA','JM CREW SAS DE CV'],['RFC','JCR 221031 219'],['REPSE','227873'],['REG. PAT.','C22-37522-10-9'],['TEL. CONT.','442 581 0226'],['SITIO WEB','www.jmcrew.com.mx']].forEach(([lbl,val])=>{
-      x.font='400 26px Arial, sans-serif'; x.fillStyle='#9ca3af'; x.fillText(lbl, W/2, y); y+=48;
-      x.font='700 46px Arial, sans-serif'; x.fillStyle='#fff'; x.fillText(val, W/2, y); y+=100;
-    });
+    x.font='800 46px Arial, sans-serif'; x.fillStyle='#fff'; x.fillText('JM CREW SAS DE CV', W/2, y); y+=130;
+    x.font='400 40px Arial, sans-serif'; x.fillStyle='#fff';
+    ['RFC JCR-221031-219','REPSE 227873','REG. PAT. C22-37522-10-9','TEL. CONT. 442 581 0226','www.jmcrew.com.mx'].forEach(t=>{ x.fillText(t, W/2, y); y+=100; });
   }
   return c;
 }
