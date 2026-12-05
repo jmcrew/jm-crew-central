@@ -322,6 +322,25 @@ app.post('/api/employees/:id/regenerate-code', auth, needAdmin, async (req, res)
   res.json({ ok: true, code });
 });
 
+// Eliminar empleado por completo (para borrar pruebas): empleado, sus
+// asistencias y sus fotos, credencial, incidencias, comprobante y sesiones.
+app.delete('/api/employees/:id', auth, needAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  const e = await db.get('SELECT id FROM employees WHERE id = ?', [id]);
+  if (!e) return sendErr(res, 404, 'Empleado no encontrado');
+  const photos = await db.all(
+    'SELECT checkin_photo_key AS k FROM attendance WHERE employee_id = ? AND checkin_photo_key IS NOT NULL UNION SELECT checkout_photo_key FROM attendance WHERE employee_id = ? AND checkout_photo_key IS NOT NULL',
+    [id, id]);
+  for (const p of photos) { if (p.k) await db.run('DELETE FROM assets WHERE key = ?', [p.k]); }
+  await db.run('DELETE FROM assets WHERE key = ?', ['comprobante_' + id]);
+  await db.run('DELETE FROM attendance WHERE employee_id = ?', [id]);
+  await db.run('DELETE FROM credentials WHERE employee_id = ?', [id]);
+  await db.run('DELETE FROM incidences WHERE employee_id = ?', [id]);
+  await db.run('DELETE FROM sessions WHERE employee_id = ?', [id]);
+  await db.run('DELETE FROM employees WHERE id = ?', [id]);
+  res.json({ ok: true });
+});
+
 // ---------------------------------------------------------------- uploads / images
 app.post('/api/upload', auth, async (req, res) => {
   const { dataUrl, kind = '' } = req.body || {};
