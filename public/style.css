@@ -149,22 +149,16 @@ footer b{color:var(--navy)}
 .login-hero .logo-mark{width:76px;height:76px;border-radius:22px;background:var(--navy);color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:2rem;font-weight:800;box-shadow:var(--shadow-lg);margin-bottom:6px}
 .login-hero .logo-mark span{color:var(--lime)}
 
-/* ---------- Credencial ---------- */
+/* ---------- Credencial (plantillas exactas de Canva) ---------- */
 .cred-wrap{display:flex;flex-wrap:wrap;gap:18px;justify-content:center;margin-top:14px}
-.cred{width:340px;max-width:100%;aspect-ratio:340/578;background:#0b0b0b;color:#fff;border-radius:18px;padding:22px 18px;text-align:center;overflow:hidden;flex:0 0 auto;box-shadow:var(--shadow-lg)}
-.cred img.logo{height:52px;max-width:250px;object-fit:contain}
-.cred img.logo.eco{height:auto;width:230px;max-width:72%;margin-top:2px}
-.cred .photo{width:180px;height:180px;object-fit:cover;border-radius:50%;margin:18px auto 12px;display:block;border:3px solid #fff;background:#222}
-.cred .photo-ph{width:180px;height:180px;border-radius:50%;margin:18px auto 12px;border:3px dashed #666;display:flex;align-items:center;justify-content:center;color:#999;font-size:.85rem}
-.cred .cname{font-weight:800;text-transform:uppercase;font-size:1.15rem;letter-spacing:.5px}
-.cred .cpos{font-size:1rem;margin-top:4px;color:#e5e7eb;font-weight:700}
-.cred .cfields{margin-top:18px}
-.cred .cfield{margin-top:8px;font-size:.92rem;font-weight:700}
-.cred.back{text-align:center;display:flex;flex-direction:column}
-.cred.back h3{letter-spacing:3px;font-size:1.05rem;border-bottom:1px solid #444;padding-bottom:10px;text-align:center}
-.cred.back img.logo{height:150px;align-self:center;background:transparent;padding:0}
-.cred.back .line{margin-top:10px;font-size:.95rem;font-weight:400}
-.cred.back .line.company{margin-top:18px;font-size:1.05rem;font-weight:800}
+.cred{position:relative;width:340px;max-width:100%;aspect-ratio:591/1004;background:#000;color:#fff;border-radius:18px;overflow:hidden;flex:0 0 auto;box-shadow:var(--shadow-lg)}
+.cred img.bg{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
+.cred .photo{position:absolute;left:50%;top:40.7%;transform:translate(-50%,-50%);width:63%;aspect-ratio:1;object-fit:cover;border-radius:50%;display:block;border:3px solid #fff;background:#222}
+.cred .photo-ph{position:absolute;left:50%;top:40.7%;transform:translate(-50%,-50%);width:63%;aspect-ratio:1;border-radius:50%;border:3px dashed #666;display:flex;align-items:center;justify-content:center;color:#999;font-size:.85rem}
+.cred .cname{position:absolute;top:64.5%;left:8px;right:8px;font-weight:800;text-transform:uppercase;font-size:1.3rem;letter-spacing:.5px;line-height:1.2;text-align:center}
+.cred .cpos{position:absolute;top:74%;left:8px;right:8px;font-size:.8rem;font-weight:700;color:#e5e7eb;text-align:center}
+.cred .cfields{position:absolute;top:82.5%;left:8px;right:8px;text-align:center}
+.cred .cfield{margin-top:8px;font-size:.8rem;font-weight:700}
 
 /* ---------- Modal ---------- */
 .modal{position:fixed;inset:0;background:rgba(120,40,60,.72);display:flex;align-items:center;justify-content:center;z-index:50;padding:14px;backdrop-filter:blur(3px)}

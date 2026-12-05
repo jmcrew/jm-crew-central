@@ -502,23 +502,17 @@ $('#changePassForm').addEventListener('submit', async e=>{
 });
 function loadAdminAll(){ setDefaultRanges(); loadEmployees(); loadAttendance(); loadAdminIncidences(); loadCuadroPreview(); }
 
-/* ---------- CREDENCIAL: vista previa HTML ---------- */
+/* ---------- CREDENCIAL: vista previa HTML (plantillas exactas de Canva) ---------- */
 function credPreviewHTML(emp, cred){
   const photo = cred && cred.photo_key ? '/api/uploads/'+cred.photo_key : null;
-  const front='<div class="cred"><img class="logo eco" src="assets/ecoflow-logo-blanco.png" alt="EcoFlow">'
+  const front='<div class="cred"><img class="bg" src="assets/cred-frente.jpg" alt="">'
     +(photo?'<img class="photo" src="'+photo+'" alt="Foto">':'<div class="photo-ph">Sin foto</div>')
     +'<div class="cname">'+esc(emp.name||'')+'</div><div class="cpos">'+esc((emp.position||'').toUpperCase())+'</div>'
     +'<div class="cfields">'
     +'<div class="cfield">NSS - '+esc((cred&&cred.nss)||'—')+'</div>'
     +'<div class="cfield">CURP - '+esc((cred&&cred.curp)||'—')+'</div>'
     +'<div class="cfield">RFC - '+esc((cred&&cred.rfc)||'—')+'</div></div></div>';
-  const back='<div class="cred back"><h3>DATOS EMPRESA</h3><img class="logo" src="assets/jmcrew-logo-blanco.png" alt="JM Crew">'
-    +'<div class="line company">JM CREW SAS DE CV</div>'
-    +'<div class="line">RFC JCR-221031-219</div>'
-    +'<div class="line">REPSE 227873</div>'
-    +'<div class="line">REG. PAT. C22-37522-10-9</div>'
-    +'<div class="line">TEL. CONT. 442 581 0226</div>'
-    +'<div class="line">www.jmcrew.com.mx</div></div>';
+  const back='<div class="cred"><img class="bg" src="assets/cred-reverso.jpg" alt=""></div>';
   return front+back;
 }
 function renderCredPreview(){
@@ -582,50 +576,36 @@ $('#credToggleBtn').addEventListener('click', async ()=>{
   }catch(e){ showErr(e.message); }
 });
 
-/* ---------- CREDENCIAL: PNG 945x1605 ---------- */
+/* ---------- CREDENCIAL: PNG 945x1605 (plantillas exactas de Canva) ---------- */
 function loadImage(src){ return new Promise((res,rej)=>{ const i=new Image(); i.crossOrigin='anonymous'; i.onload=()=>res(i); i.onerror=()=>rej(new Error('No se pudo cargar una imagen de la credencial.')); i.src=src; }); }
 async function drawCredCanvas(side){
   const W=945, H=1605;
   const c=document.createElement('canvas'); c.width=W; c.height=H;
   const x=c.getContext('2d');
-  x.fillStyle='#000'; x.fillRect(0,0,W,H);
-  x.fillStyle='#fff'; x.textAlign='center';
   if(side==='frente'){
-    try{ const logo=await loadImage('assets/ecoflow-logo-blanco.png');
-      const lw=Math.min(560, logo.naturalWidth);
-      const lh=lw*(logo.naturalHeight/logo.naturalWidth);
-      x.drawImage(logo, (W-lw)/2, 60, lw, lh);
-    }catch(_){}
-    // foto en círculo, como la credencial de referencia
-    const cy=520, R=250;
+    const bg=await loadImage('assets/cred-frente.jpg');
+    x.drawImage(bg, 0, 0, W, H);
+    // foto en círculo, en el mismo lugar que la credencial de referencia
+    const cx=472, cy=653, R=297;
     if(credPhotoKey){
       const photo=await loadImage('/api/uploads/'+credPhotoKey);
-      x.save(); x.beginPath(); x.arc(W/2, cy, R, 0, Math.PI*2); x.clip();
+      x.save(); x.beginPath(); x.arc(cx, cy, R, 0, Math.PI*2); x.clip();
       const s=Math.max((R*2)/photo.naturalWidth, (R*2)/photo.naturalHeight);
-      x.drawImage(photo, W/2-photo.naturalWidth*s/2, cy-photo.naturalHeight*s/2, photo.naturalWidth*s, photo.naturalHeight*s);
+      x.drawImage(photo, cx-photo.naturalWidth*s/2, cy-photo.naturalHeight*s/2, photo.naturalWidth*s, photo.naturalHeight*s);
       x.restore();
-      x.strokeStyle='#fff'; x.lineWidth=6; x.beginPath(); x.arc(W/2, cy, R, 0, Math.PI*2); x.stroke();
+      x.strokeStyle='#fff'; x.lineWidth=6; x.beginPath(); x.arc(cx, cy, R, 0, Math.PI*2); x.stroke();
     }
-    let y=860;
-    x.font='800 58px Arial, sans-serif'; wrapText(x, (credEmp.name||'').toUpperCase(), W/2, y, 820, 66); y+=150;
-    x.font='700 44px Arial, sans-serif'; x.fillStyle='#e5e7eb'; wrapText(x, (credEmp.position||'').toUpperCase(), W/2, y, 820, 52); y+=110; x.fillStyle='#fff';
-    [['NSS',$('#credNss').value.trim()],['CURP',$('#credCurp').value.trim().toUpperCase()],['RFC',$('#credRfc').value.trim().toUpperCase()]].forEach(([lbl,val])=>{
-      x.font='700 42px Arial, sans-serif'; x.fillStyle='#fff'; x.fillText(lbl+' - '+(val||'—'), W/2, y); y+=88;
+    x.fillStyle='#fff'; x.textAlign='center';
+    x.font='800 58px Arial, sans-serif'; wrapText(x, (credEmp.name||'').toUpperCase(), W/2, 1100, 600, 66);
+    x.font='700 36px Arial, sans-serif'; x.fillStyle='#e5e7eb'; x.fillText((credEmp.position||'').toUpperCase(), W/2, 1214);
+    x.fillStyle='#fff';
+    [['NSS',$('#credNss').value.trim()],['CURP',$('#credCurp').value.trim().toUpperCase()],['RFC',$('#credRfc').value.trim().toUpperCase()]].forEach(([lbl,val],i)=>{
+      x.fillText(lbl+' - '+(val||'—'), W/2, [1367,1426,1485][i]);
     });
   } else {
-    let y=90;
-    x.font='800 52px Arial, sans-serif'; x.fillText('DATOS EMPRESA', W/2, y); y+=40;
-    x.fillStyle='#444'; x.fillRect(80, y, W-160, 3); y+=110;
-    try{ const logo=await loadImage('assets/jmcrew-logo-blanco.png');
-      const lw=Math.min(480, logo.naturalWidth);
-      const lh=lw*(logo.naturalHeight/logo.naturalWidth);
-      x.drawImage(logo, (W-lw)/2, y, lw, lh);
-      y+=lh+80;
-    }catch(_){ y+=60; }
-    x.textAlign='center';
-    x.font='800 46px Arial, sans-serif'; x.fillStyle='#fff'; x.fillText('JM CREW SAS DE CV', W/2, y); y+=130;
-    x.font='400 40px Arial, sans-serif'; x.fillStyle='#fff';
-    ['RFC JCR-221031-219','REPSE 227873','REG. PAT. C22-37522-10-9','TEL. CONT. 442 581 0226','www.jmcrew.com.mx'].forEach(t=>{ x.fillText(t, W/2, y); y+=100; });
+    // el reverso ya trae todo fijo en la plantilla de Canva
+    const bg=await loadImage('assets/cred-reverso.jpg');
+    x.drawImage(bg, 0, 0, W, H);
   }
   return c;
 }
