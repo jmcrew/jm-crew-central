@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0f6fbf">
+<meta name="theme-color" content="#a63d52">
 <title>JM Crew Central</title>
 <link rel="stylesheet" href="style.css">
 </head>
@@ -13,7 +13,7 @@
     <img class="logo" src="assets/jmcrew-logo.png" alt="JM Crew" onerror="this.style.display='none'">
     <div>
       <h1>JM Crew Central</h1>
-      <p class="sub">Nómina y RH &middot; Cliente: EcoFlow</p>
+      <p class="sub">Nómina y RH &middot; Cliente: <b>EcoFlow</b></p>
     </div>
     <div class="spacer"></div>
     <button id="logoutBtn" class="btn ghost small hidden" type="button">Cerrar sesión</button>
@@ -26,8 +26,11 @@
 
   <!-- ============ LOGIN ============ -->
   <section id="loginScreen" class="card">
-    <h2>Bienvenido</h2>
-    <p class="muted">Ingresa con tu acceso para continuar.</p>
+    <div class="login-hero">
+      <div class="logo-mark">JM<span>&middot;</span></div>
+      <h2>Bienvenido</h2>
+      <p class="muted">Ingresa con tu acceso para continuar.</p>
+    </div>
     <div class="mode-switch" role="tablist">
       <button id="modeAdminBtn" type="button" class="active">Administrador</button>
       <button id="modeEmpBtn" type="button">Empleado</button>
@@ -60,11 +63,12 @@
   <!-- ============ ADMIN ============ -->
   <section id="adminPanel" class="hidden">
     <div class="card">
-      <h2>Panel de administración</h2>
-      <p class="muted">Gestiona empleados, asistencia, incidencias y el concentrado quincenal.</p>
+      <h2><span class="eyebrow">Administración</span>Panel de administración</h2>
+      <p class="muted">Gestiona empleados, asistencia, inventarios, incidencias y el concentrado quincenal.</p>
       <nav class="tabs" id="adminTabs">
         <button type="button" data-tab="empleados" class="active">Empleados</button>
         <button type="button" data-tab="asistencia">Asistencia</button>
+        <button type="button" data-tab="inventarios">Inventarios</button>
         <button type="button" data-tab="incidencias">Incidencias</button>
         <button type="button" data-tab="concentrado">Concentrado</button>
         <button type="button" data-tab="portales">Portales</button>
@@ -75,12 +79,12 @@
     <!-- Empleados -->
     <div id="tab-empleados" class="tab-page">
       <div class="card">
-        <h2>Nuevo empleado</h2>
+        <h2><span class="eyebrow">Equipo</span>Nuevo empleado</h2>
         <form id="empForm">
           <div class="grid2">
             <div><label for="fName">Nombre completo *</label><input id="fName" required placeholder="Ej. María López García"></div>
             <div><label for="fPosition">Puesto *</label><input id="fPosition" required placeholder="Ej. Promotor(a)"></div>
-            <div><label for="fStore">Tienda (Sam's Club) *</label><input id="fStore" required placeholder="Ej. Sam's Club Santa Fe"></div>
+            <div><label for="fStore">Tienda (Office Depot o Sam's Club) *</label><input id="fStore" required placeholder="Ej. Sam's Club Santa Fe"></div>
             <div><label for="fStart">Fecha de ingreso</label><input id="fStart" type="date"></div>
             <div><label for="fSalary">Salario base (MXN)</label><input id="fSalary" type="number" min="0" step="0.01" placeholder="12000"></div>
             <div><label for="fComm">Comisiones (MXN)</label><input id="fComm" type="number" min="0" step="0.01" placeholder="3000"></div>
@@ -92,7 +96,7 @@
         <p class="muted small">Al agregar un empleado se genera automáticamente su código de acceso de 8 caracteres. Compártelo con el empleado para que pueda entrar.</p>
       </div>
       <div class="card">
-        <h2>Empleados</h2>
+        <h2><span class="eyebrow">Equipo</span>Empleados</h2>
         <div id="empList"></div>
       </div>
     </div>
@@ -100,7 +104,7 @@
     <!-- Asistencia -->
     <div id="tab-asistencia" class="tab-page hidden">
       <div class="card">
-        <h2>Asistencia</h2>
+        <h2><span class="eyebrow">Control</span>Asistencia</h2>
         <div class="grid2">
           <div><label for="attStart">Desde</label><input id="attStart" type="date"></div>
           <div><label for="attEnd">Hasta</label><input id="attEnd" type="date"></div>
@@ -112,10 +116,54 @@
       </div>
     </div>
 
+    <!-- Inventarios (solo productos EcoFlow) -->
+    <div id="tab-inventarios" class="tab-page hidden">
+      <div class="card">
+        <h2><span class="eyebrow">EcoFlow</span>Inventarios — Productos EcoFlow</h2>
+        <p class="muted">Solo productos EcoFlow, por tienda. Registra entradas y salidas para llevar el stock al día.</p>
+        <form id="invForm">
+          <div class="grid2">
+            <div><label for="invName">Producto EcoFlow *</label><input id="invName" required placeholder="Ej. EcoFlow DELTA 2"></div>
+            <div><label for="invSku">SKU / Modelo</label><input id="invSku" placeholder="Ej. DELTA2-1024"></div>
+            <div><label for="invStore">Tienda *</label><input id="invStore" required placeholder="Ej. Sam's Club Santa Fe"></div>
+            <div><label for="invMin">Stock mínimo (aviso)</label><input id="invMin" type="number" min="0" step="1" placeholder="0"></div>
+            <div><label for="invQty">Stock inicial</label><input id="invQty" type="number" min="0" step="1" placeholder="0"></div>
+          </div>
+          <input type="hidden" id="invEditId" value="">
+          <button class="btn block" type="submit" id="invSubmitBtn">Agregar producto</button>
+          <button class="btn ghost block hidden" type="button" id="invCancelEdit">Cancelar edición</button>
+        </form>
+      </div>
+      <div class="card">
+        <h2><span class="eyebrow">EcoFlow</span>Stock por tienda</h2>
+        <div id="invList"></div>
+      </div>
+      <div class="card">
+        <h2><span class="eyebrow">EcoFlow</span>Registrar movimiento</h2>
+        <form id="invMovForm">
+          <label for="invMovProduct">Producto</label>
+          <select id="invMovProduct"></select>
+          <div class="grid2">
+            <div><label for="invMovType">Tipo</label><select id="invMovType"><option value="entrada">Entrada</option><option value="salida">Salida</option></select></div>
+            <div><label for="invMovQty">Cantidad *</label><input id="invMovQty" type="number" min="1" step="1" required placeholder="1"></div>
+            <div><label for="invMovDate">Fecha</label><input id="invMovDate" type="date"></div>
+            <div><label for="invMovBy">Quién lo registra</label><input id="invMovBy" placeholder="Ej. Jannif Espinosa"></div>
+          </div>
+          <label for="invMovNote">Nota (opcional)</label>
+          <input id="invMovNote" type="text" placeholder="Ej. Entrega a tienda / Venta / Devolución">
+          <button class="btn block" type="submit">Registrar movimiento</button>
+        </form>
+      </div>
+      <div class="card">
+        <h2><span class="eyebrow">EcoFlow</span>Movimientos recientes</h2>
+        <div id="invMovList"></div>
+      </div>
+    </div>
+
     <!-- Incidencias -->
     <div id="tab-incidencias" class="tab-page hidden">
       <div class="card">
-        <h2>Incidencias</h2>
+        <h2><span class="eyebrow">Gestión</span>Incidencias</h2>
         <div id="adminIncList"></div>
       </div>
     </div>
@@ -123,7 +171,7 @@
     <!-- Concentrado -->
     <div id="tab-concentrado" class="tab-page hidden">
       <div class="card">
-        <h2>Concentrado quincenal</h2>
+        <h2><span class="eyebrow">Quincena</span>Concentrado quincenal</h2>
         <p class="muted">El PowerPoint sigue el formato <strong>Attendance JM CREW</strong>: el cuadro de pago va en la primera página, y por cada promotor y día, sus fotos de check-in y check-out (o descanso / capacitación).</p>
         <div class="grid2">
           <div><label for="concStart">Desde</label><input id="concStart" type="date"></div>
@@ -134,7 +182,7 @@
         <button id="concBtn" class="btn green block" type="button">Generar PowerPoint</button>
       </div>
       <div class="card">
-        <h2>Cuadro de pago</h2>
+        <h2><span class="eyebrow">Quincena</span>Cuadro de pago</h2>
         <p class="muted">Sube la imagen del cuadro de pago. Va en la primera página del PowerPoint.</p>
         <label for="cuadroFile">Imagen del cuadro de pago</label>
         <input id="cuadroFile" type="file" accept="image/*">
@@ -146,7 +194,7 @@
     <!-- Portales -->
     <div id="tab-portales" class="tab-page hidden">
       <div class="card">
-        <h2>Portales oficiales</h2>
+        <h2><span class="eyebrow">Trámites</span>Portales oficiales</h2>
         <p class="muted">Entra a los portales oficiales con tu e.firma. <strong>La app no guarda ni usa tu e.firma.</strong></p>
         <div class="banner info">Si la vista bloquea la pestaña, copia la liga y pégala en Safari o Chrome para entrar con tu e.firma.</div>
         <div class="portal">
@@ -171,12 +219,12 @@
     <!-- Respaldo -->
     <div id="tab-respaldo" class="tab-page hidden">
       <div class="card">
-        <h2>Respaldo</h2>
+        <h2><span class="eyebrow">Seguridad</span>Respaldo</h2>
         <p class="muted">Descarga una copia de seguridad de toda la información (empleados, asistencia, incidencias y credenciales) en formato JSON.</p>
         <button id="backupBtn" class="btn block" type="button">Descargar respaldo (JSON)</button>
       </div>
       <div class="card">
-        <h2>Cambiar contraseña de administrador</h2>
+        <h2><span class="eyebrow">Seguridad</span>Cambiar contraseña de administrador</h2>
         <form id="changePassForm">
           <label for="curPass">Contraseña actual</label>
           <input id="curPass" type="password" autocomplete="current-password" required>
@@ -188,7 +236,7 @@
         </form>
       </div>
       <div class="card">
-        <h2>Guía de publicación en Render</h2>
+        <h2><span class="eyebrow">Seguridad</span>Guía de publicación en Render</h2>
         <p class="muted">Pasos para publicar JM Crew Central en Render (plan gratuito Hobby).</p>
         <ol class="steps">
           <li>En <strong>Render</strong>, crea una base de datos <strong>PostgreSQL gratuita</strong> y copia su <code>DATABASE_URL</code> interna.</li>
@@ -243,7 +291,17 @@
 
     <div class="card">
       <h2>Registro de hoy</h2>
-      <p class="muted">Tómate la foto dentro de la tienda. Se requiere tu ubicación para confirmar que estás ahí.</p>
+      <p class="muted">Primero elige la tienda en la que te presentas hoy y luego tómate la foto dentro de la tienda. Se requiere tu ubicación para confirmar que estás ahí.</p>
+      <label for="checkinChain">¿En qué tienda te presentas hoy? *</label>
+      <select id="checkinChain">
+        <option value="">Elige la cadena</option>
+        <option value="Office Depot">Office Depot</option>
+        <option value="Sam's Club">Sam's Club</option>
+      </select>
+      <label for="checkinStore">Tienda *</label>
+      <input id="checkinStore" list="storeList" placeholder="Escribe o elige la tienda" autocomplete="off">
+      <datalist id="storeList"></datalist>
+      <p class="muted small">Si tu tienda no aparece en la lista, escríbela. Puedes cambiar la tienda cada día.</p>
       <div class="checkin-grid">
         <button id="checkinBtn" class="btn green" type="button">📸 Check-in<br><span class="small">Entrada</span></button>
         <button id="checkoutBtn" class="btn" type="button">📸 Check-out<br><span class="small">Salida</span></button>
@@ -293,7 +351,7 @@
     </div>
   </section>
 
-  <footer>JM Crew Central</footer>
+  <footer><b>JM Crew Central</b> &middot; Nómina y RH &middot; Cliente: EcoFlow</footer>
 </main>
 
 <!-- Photo viewer -->

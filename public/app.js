@@ -14,6 +14,10 @@ let credPhotoDataUrl = null;
 const INC_LABELS = {falta:'Falta', retardo:'Retardo', horas_extra:'Horas extra', vacaciones:'Vacaciones', incapacidad:'Incapacidad', permiso:'Permiso'};
 const INC_STATUS = {pendiente:'Pendiente', aprobada:'Aprobada', rechazada:'Rechazada'};
 
+/* Tiendas conocidas (del archivo Cluster tiendas de Jan): la cadena se elige primero y la tienda se escribe o se elige de la lista; si no aparece, se puede escribir. */
+const STORES = {"Office Depot": ["Acapulco Diamante", "Aguascalientes", "Alfredo del Mazo", "Altabrisa", "Américas", "Barragán", "Blvd. Norte Puebla", "Calzada Independencia", "Campanario", "Campeche", "Cancún", "Cd. Victoria", "Celaya", "Celaya II", "Chetumal", "Chihuahua", "Ciudad Juárez", "Coacalco", "Coatzacoalcos", "Colima", "Cordilleras", "Cuautitlán Izcalli", "Cuautla", "Del Valle", "Ensenada", "Garza Sada", "Gran Terraza Coapa", "Gustavo Baz", "Héroes", "Irapuato", "Jinetes", "La Viga", "Leon", "Lindavista", "Los Cabos", "López Mateos", "Manzanillo", "Metepec", "Mexicali", "Miramontes", "Miyana", "Morelia", "Morelia II", "MultiPlaza Aragon", "Mérida", "Nuevo Laredo", "Oaxaca I", "Oaxaca II", "Oaxaca III", "Pachuca", "Pachuca II", "Palomar", "Parque Delta", "Patria", "Playa del Carmen", "Poza Rica", "Puebla", "Puebla Zona Dorada", "Puerto Vallarta", "Querétaro", "Reynosa", "Saltillo", "San Juan De Aragon", "San Juan del Río", "San Luis Potosi Sendero", "San Luis Potosí", "Santa Fe", "Santa Mónica", "Satélite", "Tampico", "Tapachula", "Tepic", "Texcoco", "Tlaxcala", "Toluca", "Torreón", "Tulancingo", "Tuxtla Gutierrez", "Tuxtla II", "Uruapan", "Vasconcelos", "Veracruz", "Villahermosa", "Villahermosa  II", "Vía Rapida", "Zacatecas", "Zaragoza (Neza)", "Zavaleta"], "Sam's Club": ["Libramiento Reynosa", "Mirasur", "Santa Fe"]};
+
+
 /* ---------- helpers ---------- */
 function todayStr(d){ d = d || new Date(); const p=n=>String(n).padStart(2,'0'); return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate()); }
 function fmtDate(s){ if(!s) return '—'; const p=s.split('-'); return p.length===3 ? p[2]+'/'+p[1]+'/'+p[0] : s; }
@@ -178,6 +182,7 @@ $('#adminTabs').addEventListener('click', e=>{
   $$('.tab-page').forEach(p=>p.classList.add('hidden'));
   $('#tab-'+b.dataset.tab).classList.remove('hidden');
   if(b.dataset.tab==='asistencia') loadAttendance();
+  if(b.dataset.tab==='inventarios') loadInventory();
   if(b.dataset.tab==='incidencias') loadAdminIncidences();
   if(b.dataset.tab==='concentrado') loadCuadroPreview();
 });
@@ -297,7 +302,7 @@ function renderAttendance(days){
       const loc = d.checkin_lat!=null ? '<a href="https://maps.google.com/?q='+d.checkin_lat+','+d.checkin_lng+'" target="_blank" rel="noopener">Ver entrada</a>'
         + (d.checkout_lat!=null ? '<br><a href="https://maps.google.com/?q='+d.checkout_lat+','+d.checkout_lng+'" target="_blank" rel="noopener">Ver salida</a>':'') : '—';
       return '<tr><td>'+fmtDate(d.date)+'<br>'+kind+(d.note?'<br><span class="muted small">'+esc(d.note)+'</span>':'')+'</td>'
-        +'<td><strong>'+esc(d.employee_name||'')+'</strong><br><span class="muted">'+esc(d.store||'')+'</span></td>'
+        +'<td><strong>'+esc(d.employee_name||'')+'</strong><br><span class="muted">'+esc(storeLabel(d)||'—')+'</span></td>'
         +'<td>'+(d.checkin_time||'—')+'</td><td>'+(d.checkout_time||'—')+'</td>'
         +'<td>'+loc+'</td><td>'+photos+'<br><button class="btn red small" type="button" data-del-att="'+d.id+'">Eliminar</button></td></tr>';
     }).join('')+'</tbody></table></div>';
@@ -313,6 +318,99 @@ $('#attList').addEventListener('click', async e=>{
 function openPhoto(src){ $('#photoFull').src=src; $('#photoModal').classList.remove('hidden'); }
 $('#photoClose').addEventListener('click', ()=>{ $('#photoModal').classList.add('hidden'); $('#photoFull').src=''; });
 $('#photoModal').addEventListener('click', e=>{ if(e.target.id==='photoModal'){ $('#photoModal').classList.add('hidden'); $('#photoFull').src=''; } });
+
+/* ---------- ADMIN: inventarios (solo productos EcoFlow) ---------- */
+let invProducts = [];
+async function loadInventory(){
+  try{
+    const r = await api('/api/inventory');
+    invProducts = r.products || [];
+    if(!$('#invMovDate').value) $('#invMovDate').value = todayStr();
+    renderInventory();
+    await loadInvMovements();
+  }catch(e){ showErr(e.message); }
+}
+function renderInventory(){
+  const box = $('#invList');
+  const sel = $('#invMovProduct');
+  sel.innerHTML = invProducts.map(p=>'<option value="'+p.id+'">'+esc(p.name)+' — '+esc(p.store||'')+' (stock: '+p.quantity+')</option>').join('');
+  if(!invProducts.length){ box.innerHTML='<div class="empty"><div class="big">📦</div><p>Aún no hay productos EcoFlow en inventario.<br>Agrega el primero con el formulario de arriba.</p></div>'; return; }
+  box.innerHTML='<div class="table-wrap"><table><thead><tr><th>Producto</th><th>SKU / Modelo</th><th>Tienda</th><th>Stock</th><th></th></tr></thead><tbody>'
+    + invProducts.map(p=>{
+      const low = p.quantity <= (p.min_stock||0) && (p.min_stock||0) > 0;
+      return '<tr><td><strong>'+esc(p.name)+'</strong>'+(low?'<br><span class="badge pendiente">Stock bajo</span>':'')+'</td>'
+        +'<td>'+esc(p.sku||'—')+'</td><td>'+esc(p.store||'')+'</td>'
+        +'<td><strong>'+p.quantity+'</strong>'+((p.min_stock||0)>0?' <span class="muted small">/ mín. '+p.min_stock+'</span>':'')+'</td>'
+        +'<td><button class="btn small" type="button" data-inv-edit="'+p.id+'">Editar</button> '
+        +'<button class="btn red small" type="button" data-inv-del="'+p.id+'">Eliminar</button></td></tr>';
+    }).join('')+'</tbody></table></div>';
+}
+async function loadInvMovements(){
+  try{
+    const r = await api('/api/inventory/movements?limit=50');
+    const list = r.movements || [];
+    const box = $('#invMovList');
+    if(!list.length){ box.innerHTML='<div class="empty"><p>Aún no hay movimientos.</p></div>'; return; }
+    box.innerHTML='<div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Producto / Tienda</th><th>Tipo</th><th>Cantidad</th><th>Nota</th></tr></thead><tbody>'
+      + list.map(m=>'<tr><td>'+fmtDate(m.date)+'</td><td><strong>'+esc(m.product_name||'')+'</strong><br><span class="muted">'+esc(m.store||'')+'</span></td>'
+        +'<td><span class="badge '+(m.type==='entrada'?'activo':'baja')+'">'+(m.type==='entrada'?'Entrada':'Salida')+'</span></td>'
+        +'<td><strong>'+(m.type==='entrada'?'+':'−')+m.quantity+'</strong></td>'
+        +'<td>'+esc(m.note||'')+(m.by_name?'<br><span class="muted small">'+esc(m.by_name)+'</span>':'')+'</td></tr>').join('')
+      +'</tbody></table></div>';
+  }catch(e){ /* no bloquea la lista de productos */ }
+}
+$('#invForm').addEventListener('submit', async e=>{
+  e.preventDefault();
+  const payload = {
+    name: $('#invName').value.trim(), sku: $('#invSku').value.trim(), store: $('#invStore').value.trim(),
+    min_stock: $('#invMin').value==='' ? 0 : Number($('#invMin').value),
+    quantity: $('#invQty').value==='' ? 0 : Number($('#invQty').value)
+  };
+  if(!payload.name || !payload.store) return showErr('Completa el producto y la tienda.');
+  const editId = $('#invEditId').value;
+  try{
+    if(editId){
+      await api('/api/inventory/products/'+editId, {method:'PUT', body:JSON.stringify({name:payload.name, sku:payload.sku, store:payload.store, min_stock:payload.min_stock})});
+      showOk('Producto actualizado.');
+    } else {
+      await api('/api/inventory/products', {method:'POST', body:JSON.stringify(payload)});
+      showOk('Producto EcoFlow agregado al inventario.');
+    }
+    $('#invForm').reset(); $('#invEditId').value=''; $('#invSubmitBtn').textContent='Agregar producto'; $('#invCancelEdit').classList.add('hidden');
+    loadInventory();
+  }catch(err){ showErr(err.message); }
+});
+$('#invCancelEdit').addEventListener('click', ()=>{ $('#invForm').reset(); $('#invEditId').value=''; $('#invSubmitBtn').textContent='Agregar producto'; $('#invCancelEdit').classList.add('hidden'); });
+$('#invList').addEventListener('click', async e=>{
+  const b = e.target.closest('button'); if(!b) return;
+  const id = b.dataset.invEdit || b.dataset.invDel;
+  const p = invProducts.find(x=>String(x.id)===String(id)); if(!p) return;
+  if(b.dataset.invEdit){
+    $('#invEditId').value=p.id; $('#invName').value=p.name||''; $('#invSku').value=p.sku||'';
+    $('#invStore').value=p.store||''; $('#invMin').value=p.min_stock==null?'':p.min_stock; $('#invQty').value='';
+    $('#invSubmitBtn').textContent='Guardar cambios'; $('#invCancelEdit').classList.remove('hidden');
+    window.scrollTo({top:0,behavior:'smooth'});
+  } else if(b.dataset.invDel){
+    if(!confirm('¿Eliminar "'+p.name+'" de '+p.store+' y todos sus movimientos?')) return;
+    try{ await api('/api/inventory/products/'+p.id, {method:'DELETE'}); showOk('Producto eliminado.'); loadInventory(); }
+    catch(err){ showErr(err.message); }
+  }
+});
+$('#invMovForm').addEventListener('submit', async e=>{
+  e.preventDefault();
+  const pid = $('#invMovProduct').value;
+  if(!pid) return showErr('Primero agrega un producto al inventario.');
+  const qty = Number($('#invMovQty').value);
+  if(!qty || qty < 1) return showErr('La cantidad debe ser mayor que cero.');
+  try{
+    await api('/api/inventory/movements', {method:'POST', body:JSON.stringify({
+      product_id: Number(pid), type: $('#invMovType').value, quantity: qty,
+      date: $('#invMovDate').value || todayStr(), note: $('#invMovNote').value.trim(), by_name: $('#invMovBy').value.trim()})});
+    showOk('Movimiento registrado.');
+    $('#invMovForm').reset(); $('#invMovDate').value = todayStr();
+    loadInventory();
+  }catch(err){ showErr(err.message); }
+});
 
 /* ---------- ADMIN: incidencias ---------- */
 async function loadAdminIncidences(){
@@ -350,7 +448,7 @@ $('#concBtn').addEventListener('click', async ()=>{
 async function loadCuadroPreview(){
   try{
     const r=await api('/api/cuadro');
-    $('#cuadroPreview').innerHTML = r.dataUrl ? '<p class="muted">Cuadro de pago actual:</p><img src="'+r.dataUrl+'" alt="Cuadro de pago" style="max-width:100%;border:1px solid var(--line);border-radius:12px">' : '<p class="muted">Aún no hay cuadro de pago subido.</p>';
+    $('#cuadroPreview').innerHTML = r.dataUrl ? '<p class="muted">Cuadro de pago actual:</p><img src="'+r.dataUrl+'" alt="Cuadro de pago" class="img-fit">' : '<p class="muted">Aún no hay cuadro de pago subido.</p>';
   }catch(e){ $('#cuadroPreview').innerHTML=''; }
 }
 $('#cuadroBtn').addEventListener('click', async ()=>{
@@ -537,6 +635,50 @@ function credFileName(side){
 $('#credFrontBtn').addEventListener('click', async ()=>{ try{ downloadCanvas(await drawCredCanvas('frente'), credFileName('frente')); }catch(e){ showErr(e.message); } });
 $('#credBackBtn2').addEventListener('click', async ()=>{ try{ downloadCanvas(await drawCredCanvas('reverso'), credFileName('reverso')); }catch(e){ showErr(e.message); } });
 
+
+/* ---------- Tienda del check-in (Office Depot / Sam's Club) ---------- */
+let checkinStoreInit = false;
+function parseAssignedStore(storeStr){
+  const s = String(storeStr||'').trim();
+  if(!s) return {chain:'', name:''};
+  for(const chain of Object.keys(STORES)){
+    if(s.toLowerCase().startsWith(chain.toLowerCase())) return {chain, name: s.slice(chain.length).trim()};
+  }
+  for(const chain of Object.keys(STORES)){
+    if(STORES[chain].some(n => n.toLowerCase() === s.toLowerCase())) return {chain, name: s};
+  }
+  return {chain:'', name:s};
+}
+function fillStoreList(chain){
+  const names = chain && STORES[chain] ? STORES[chain] : [];
+  $('#storeList').innerHTML = names.map(n=>'<option value="'+esc(n)+'">').join('');
+}
+function initCheckinStore(){
+  const sel = $('#checkinChain'), input = $('#checkinStore');
+  const parsed = parseAssignedStore(me && me.store);
+  if(parsed.chain){ sel.value = parsed.chain; fillStoreList(parsed.chain); }
+  else fillStoreList('');
+  input.value = parsed.name || '';
+  if(!checkinStoreInit){
+    checkinStoreInit = true;
+    sel.addEventListener('change', ()=>{ fillStoreList(sel.value); input.value=''; input.focus(); });
+  }
+}
+function getCheckinStore(){
+  const chain = $('#checkinChain').value;
+  const name = $('#checkinStore').value.trim();
+  if(!chain){ showErr("Elige primero si es Office Depot o Sam's Club."); return null; }
+  if(!name){ showErr('Escribe o elige la tienda en la que te presentas hoy.'); return null; }
+  return {store_chain: chain, store_name: name};
+}
+function storeLabel(d){
+  if(d.store_chain && d.store_name) return d.store_chain + ' ' + d.store_name;
+  const fb = String(d.store||'').trim();
+  if(!fb) return '';
+  if(/^(Office Depot|Sam's Club|Sams Club)\b/i.test(fb)) return fb;
+  return "Sam's Club " + fb;
+}
+
 /* ---------- EMPLEADO ---------- */
 async function loadEmployeeMe(){
   try{ const r=await api('/api/employees/me'); me=r.employee; showScreen('employee'); renderEmployee(); }
@@ -546,6 +688,7 @@ async function renderEmployee(){
   if(!me){ await loadEmployeeMe(); return; }
   $('#empWelcome').textContent='Hola, '+(me.name||'');
   $('#empStoreLine').textContent=(me.position||'')+' · '+(me.store||'');
+  initCheckinStore();
   loadTodayStatus(); loadMyIncidences(); loadMyCredential();
 }
 async function loadTodayStatus(){
@@ -556,6 +699,7 @@ async function loadTodayStatus(){
     if(!days.length){ box.innerHTML='<p class="muted">Hoy aún no tienes registro. Haz tu check-in al llegar a la tienda.</p>'; return; }
     const d=days[0];
     box.innerHTML='<div class="banner info">Hoy ('+fmtDate(d.date)+'): '
+      +(storeLabel(d)?' Tienda: <strong>'+esc(storeLabel(d))+'</strong>.':'')
       +(d.kind==='descanso'?'Día de descanso.':d.kind==='capacitacion'?'Capacitación.':'')
       +(d.checkin_time?' Check-in: <strong>'+esc(d.checkin_time)+'</strong>.':'')
       +(d.checkout_time?' Check-out: <strong>'+esc(d.checkout_time)+'</strong>.':' Sin check-out todavía.')
@@ -563,6 +707,8 @@ async function loadTodayStatus(){
   }catch(e){ /* no bloquea el resto */ }
 }
 async function doCheck(kind){
+  const store = getCheckinStore();
+  if(!store) return;
   const input = kind==='checkin' ? $('#checkinFile') : $('#checkoutFile');
   input.value='';
   input.onchange=async ()=>{
@@ -573,7 +719,7 @@ async function doCheck(kind){
       const dataUrl=await processPhotoFile(f);
       const key=await uploadPhoto(dataUrl, kind);
       const path = kind==='checkin' ? '/api/attendance/checkin' : '/api/attendance/checkout';
-      const r=await api(path,{method:'POST', body:JSON.stringify({employee_id:me.id, date:todayStr(), photo_key:key, lat:loc.lat, lng:loc.lng})});
+      const r=await api(path,{method:'POST', body:JSON.stringify(Object.assign({employee_id:me.id, date:todayStr(), photo_key:key, lat:loc.lat, lng:loc.lng}, store))});
       const t = kind==='checkin' ? (r.day&&r.day.checkin_time) : (r.day&&r.day.checkout_time);
       showOk((kind==='checkin'?'Check-in registrado':'Check-out registrado')+(t?' a las '+t+' (hora del servidor).':''));
       loadTodayStatus();
