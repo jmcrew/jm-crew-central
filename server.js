@@ -410,7 +410,7 @@ app.get('/api/attendance', auth, async (req, res) => {
   else if (employee_id) { sql += ' AND a.employee_id = ?'; params.push(Number(employee_id)); }
   if (start) { sql += ' AND a.date >= ?'; params.push(start); }
   if (end) { sql += ' AND a.date <= ?'; params.push(end); }
-  sql += ' ORDER BY a.date DESC, e.name';
+  sql += ' ORDER BY a.date, e.name';
   const days = await db.all(sql, params);
   res.json({ days });
 });
@@ -604,7 +604,17 @@ app.get('/api/concentrado', auth, needAdmin, async (req, res) => {
   // Tienda del día: la elegida en el check-in; si es un registro viejo sin tienda,
   // se usa la tienda asignada al empleado (que ya puede venir como "Sam's Club X").
   const storeLine = (d, fallbackStore) => {
-    if (d.store_chain && d.store_name) return `Tienda ${d.store_chain} ${d.store_name}`;
+    const stripChain = (chain, name) => {
+      const c = String(chain || '').trim();
+      let n = String(name || '').trim();
+      if (c) {
+        const esc = c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        n = n.replace(new RegExp('^' + esc + '\\s+', 'i'), '');
+        n = n.replace(/^Sams\s+Club\s+/i, '');
+      }
+      return n;
+    };
+    if (d.store_chain && d.store_name) return `Tienda ${d.store_chain} ${stripChain(d.store_chain, d.store_name)}`;
     const fb = String(fallbackStore || '').trim();
     if (!fb) return 'Tienda';
     if (/^(Office Depot|Sam's Club|Sams Club)\b/i.test(fb)) return `Tienda ${fb}`;
@@ -676,11 +686,19 @@ app.get('/api/concentrado', auth, needAdmin, async (req, res) => {
 
   const days = await db.all(
     `SELECT a.*, e.name AS employee_name, e.store AS store FROM attendance a JOIN employees e ON e.id = a.employee_id
-     WHERE a.date >= ? AND a.date <= ? ORDER BY e.name, a.date`, [start, end]);
+     WHERE a.date >= ? AND a.date <= ? ORDER BY a.date, e.name`, [start, end]);
   const byEmp = {};
   for (const d of days) { (byEmp[d.employee_id] = byEmp[d.employee_id] || { name: d.employee_name, store: d.store, days: [] }).days.push(d); }
+  // Orden del reporte: por trabajador, pero los trabajadores en el orden de su
+  // PRIMER día en el periodo (cronológico), no por id ni por nombre. Antes el
+  // Object.keys agrupaba por id y el 4 de diciembre salía antes que el 3.
+  const empIds = Object.keys(byEmp).sort((a, b) => {
+    const da = byEmp[a].days[0].date, db = byEmp[b].days[0].date;
+    if (da !== db) return da < db ? -1 : 1;
+    return String(byEmp[a].name).localeCompare(String(byEmp[b].name));
+  });
 
-  for (const empId of Object.keys(byEmp)) {
+  for (const empId of empIds) {
     const emp = byEmp[empId];
     for (const d of emp.days) {
       const s = pptx.addSlide();
