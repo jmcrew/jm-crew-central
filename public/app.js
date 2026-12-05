@@ -592,12 +592,12 @@ async function drawCredCanvas(side){
   x.fillStyle='#fff'; x.textAlign='center';
   if(side==='frente'){
     try{ const logo=await loadImage('assets/ecoflow-logo-blanco.png');
-      const lw=Math.min(520, logo.naturalWidth);
+      const lw=Math.min(560, logo.naturalWidth);
       const lh=lw*(logo.naturalHeight/logo.naturalWidth);
       x.drawImage(logo, (W-lw)/2, 60, lw, lh);
     }catch(_){}
     // foto en círculo, como la credencial de referencia
-    const cy=490, R=210;
+    const cy=520, R=250;
     if(credPhotoKey){
       const photo=await loadImage('/api/uploads/'+credPhotoKey);
       x.save(); x.beginPath(); x.arc(W/2, cy, R, 0, Math.PI*2); x.clip();
@@ -606,7 +606,7 @@ async function drawCredCanvas(side){
       x.restore();
       x.strokeStyle='#fff'; x.lineWidth=6; x.beginPath(); x.arc(W/2, cy, R, 0, Math.PI*2); x.stroke();
     }
-    let y=820;
+    let y=860;
     x.font='800 58px Arial, sans-serif'; wrapText(x, (credEmp.name||'').toUpperCase(), W/2, y, 820, 66); y+=150;
     x.font='700 44px Arial, sans-serif'; x.fillStyle='#e5e7eb'; wrapText(x, (credEmp.position||'').toUpperCase(), W/2, y, 820, 52); y+=110; x.fillStyle='#fff';
     [['NSS',$('#credNss').value.trim()],['CURP',$('#credCurp').value.trim().toUpperCase()],['RFC',$('#credRfc').value.trim().toUpperCase()]].forEach(([lbl,val])=>{
