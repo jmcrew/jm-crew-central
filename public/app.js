@@ -586,7 +586,7 @@ async function drawCredCanvas(side){
     const bg=await loadImage('assets/cred-frente.jpg');
     x.drawImage(bg, 0, 0, W, H);
     // foto en círculo, en el mismo lugar que la credencial de referencia
-    const cx=472, cy=653, R=297;
+    const cx=472, cy=653, R=282;
     if(credPhotoKey){
       const photo=await loadImage('/api/uploads/'+credPhotoKey);
       x.save(); x.beginPath(); x.arc(cx, cy, R, 0, Math.PI*2); x.clip();
@@ -600,7 +600,7 @@ async function drawCredCanvas(side){
     x.font='700 36px Arial, sans-serif'; x.fillStyle='#e5e7eb'; x.fillText((credEmp.position||'').toUpperCase(), W/2, 1214);
     x.fillStyle='#fff';
     [['NSS',$('#credNss').value.trim()],['CURP',$('#credCurp').value.trim().toUpperCase()],['RFC',$('#credRfc').value.trim().toUpperCase()]].forEach(([lbl,val],i)=>{
-      x.fillText(lbl+' - '+(val||'—'), W/2, [1367,1426,1485][i]);
+      x.fillText(lbl+' - '+(val||'—'), W/2, [1290,1349,1408][i]);
     });
   } else {
     // el reverso ya trae todo fijo en la plantilla de Canva
