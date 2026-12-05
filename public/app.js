@@ -511,7 +511,7 @@ function credPreviewHTML(emp, cred){
     +'<div class="cfield"><div class="lbl">NSS</div><div class="val">'+esc((cred&&cred.nss)||'—')+'</div></div>'
     +'<div class="cfield"><div class="lbl">CURP</div><div class="val">'+esc((cred&&cred.curp)||'—')+'</div></div>'
     +'<div class="cfield"><div class="lbl">RFC</div><div class="val">'+esc((cred&&cred.rfc)||'—')+'</div></div></div>';
-  const back='<div class="cred back"><h3>DATOS EMPRESA</h3><img class="logo" src="assets/jmcrew-logo.png" alt="JM Crew">'
+  const back='<div class="cred back"><h3>DATOS EMPRESA</h3><img class="logo" src="assets/jmcrew-logo-blanco.png" alt="JM Crew">'
     +'<div class="line"><small>EMPRESA</small>JM CREW SAS DE CV</div>'
     +'<div class="line"><small>RFC</small>JCR 221031 219</div>'
     +'<div class="line"><small>REPSE</small>227873</div>'
@@ -616,15 +616,16 @@ async function drawCredCanvas(side){
     let y=90;
     x.font='800 52px Arial, sans-serif'; x.fillText('DATOS EMPRESA', W/2, y); y+=40;
     x.fillStyle='#444'; x.fillRect(80, y, W-160, 3); y+=110;
-    try{ const logo=await loadImage('assets/jmcrew-logo.png');
-      const lw=Math.min(520, logo.naturalWidth*(140/logo.naturalHeight));
-      x.fillStyle='#fff'; roundRect(x, (W-lw)/2-20, y-20, lw+40, 180, 20); x.fill();
-      x.drawImage(logo, (W-lw)/2, y, lw, lw*(logo.naturalHeight/logo.naturalWidth));
-    }catch(_){}
-    y+=260; x.textAlign='left';
+    try{ const logo=await loadImage('assets/jmcrew-logo-blanco.png');
+      const lw=Math.min(400, logo.naturalWidth);
+      const lh=lw*(logo.naturalHeight/logo.naturalWidth);
+      x.drawImage(logo, (W-lw)/2, y, lw, lh);
+      y+=lh+70;
+    }catch(_){ y+=60; }
+    x.textAlign='center';
     [['EMPRESA','JM CREW SAS DE CV'],['RFC','JCR 221031 219'],['REPSE','227873'],['REG. PAT.','C22-37522-10-9'],['TEL. CONT.','442 581 0226'],['SITIO WEB','www.jmcrew.com.mx']].forEach(([lbl,val])=>{
-      x.font='400 26px Arial, sans-serif'; x.fillStyle='#9ca3af'; x.fillText(lbl, 110, y); y+=50;
-      x.font='700 46px Arial, sans-serif'; x.fillStyle='#fff'; x.fillText(val, 110, y); y+=110;
+      x.font='400 26px Arial, sans-serif'; x.fillStyle='#9ca3af'; x.fillText(lbl, W/2, y); y+=48;
+      x.font='700 46px Arial, sans-serif'; x.fillStyle='#fff'; x.fillText(val, W/2, y); y+=100;
     });
   }
   return c;
