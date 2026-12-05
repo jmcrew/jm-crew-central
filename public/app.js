@@ -69,14 +69,23 @@ function fileToDataUrl(file){
 function downscale(dataUrl){
   return new Promise((resolve,reject)=>{
     const img=new Image();
-    img.onload=()=>{
-      const maxW=1280;
-      const scale=Math.min(1, maxW/img.naturalWidth);
-      const w=Math.max(1, Math.round(img.naturalWidth*scale));
-      const h=Math.max(1, Math.round(img.naturalHeight*scale));
-      const c=document.createElement('canvas'); c.width=w; c.height=h;
-      c.getContext('2d').drawImage(img,0,0,w,h);
-      resolve(c.toDataURL('image/jpeg',0.8));
+    img.onload=async ()=>{
+      try{
+        // Respetar la orientación EXIF de la foto del teléfono: sin esto una
+        // foto vertical salía girada o recortada al dibujarla en el canvas.
+        // createImageBitmap con imageOrientation:'from-image' hornea la
+        // orientación real en los píxeles antes de guardar.
+        let src=img;
+        try{ if(window.createImageBitmap){ src=await createImageBitmap(img,{imageOrientation:'from-image'}); } }catch(e){ src=img; }
+        const sw=src.width||img.naturalWidth, sh=src.height||img.naturalHeight;
+        const maxW=1920;
+        const scale=Math.min(1, maxW/sw);
+        const w=Math.max(1, Math.round(sw*scale));
+        const h=Math.max(1, Math.round(sh*scale));
+        const c=document.createElement('canvas'); c.width=w; c.height=h;
+        c.getContext('2d').drawImage(src,0,0,w,h);
+        resolve(c.toDataURL('image/jpeg',0.92));
+      }catch(e){ reject(new Error('No se pudo procesar la foto. Intenta con otra imagen.')); }
     };
     img.onerror=()=>reject(new Error('No se pudo procesar la foto. Intenta con otra imagen.'));
     img.src=dataUrl;
@@ -672,7 +681,13 @@ function getCheckinStore(){
   return {store_chain: chain, store_name: name};
 }
 function storeLabel(d){
-  if(d.store_chain && d.store_name) return d.store_chain + ' ' + d.store_name;
+  if(d.store_chain && d.store_name){
+    const c=String(d.store_chain).trim();
+    let n=String(d.store_name).trim();
+    const esc=c.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+    n=n.replace(new RegExp('^'+esc+'\\s+','i'),'').replace(/^Sams\s+Club\s+/i,'');
+    return c+' '+n;
+  }
   const fb = String(d.store||'').trim();
   if(!fb) return '';
   if(/^(Office Depot|Sam's Club|Sams Club)\b/i.test(fb)) return fb;
