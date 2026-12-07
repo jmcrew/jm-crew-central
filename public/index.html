@@ -291,7 +291,7 @@
 
     <div class="card">
       <h2>Registro de hoy</h2>
-      <p class="muted">Primero elige la tienda en la que te presentas hoy y luego tómate la foto dentro de la tienda. Se requiere tu ubicación para confirmar que estás ahí.</p>
+      <p class="muted">Primero elige la tienda en la que te presentas hoy. Puedes tomar la foto en vivo o elegir una foto de tu galería (la que ya tomaste con la app de siempre). La foto se guarda con marca de agua: tu nombre, tienda, fecha, hora y ubicación. Se requiere tu ubicación para confirmar que estás ahí.</p>
       <label for="checkinChain">¿En qué tienda te presentas hoy? *</label>
       <select id="checkinChain">
         <option value="">Elige la cadena</option>
@@ -303,12 +303,37 @@
       <datalist id="storeList"></datalist>
       <p class="muted small">Si tu tienda no aparece en la lista, escríbela. Puedes cambiar la tienda cada día.</p>
       <div class="checkin-grid">
-        <button id="checkinBtn" class="btn green" type="button">📸 Check-in<br><span class="small">Entrada</span></button>
-        <button id="checkoutBtn" class="btn" type="button">📸 Check-out<br><span class="small">Salida</span></button>
+        <button id="checkinBtn" class="btn green" type="button">📸 Check-in<br><span class="small">Tomar foto</span></button>
+        <button id="checkinGalleryBtn" class="btn ghost" type="button">🖼️ Check-in<br><span class="small">De galería</span></button>
+        <button id="checkoutBtn" class="btn" type="button">📸 Check-out<br><span class="small">Tomar foto</span></button>
+        <button id="checkoutGalleryBtn" class="btn ghost" type="button">🖼️ Check-out<br><span class="small">De galería</span></button>
       </div>
       <input id="checkinFile" type="file" accept="image/*" capture="environment" class="hidden">
       <input id="checkoutFile" type="file" accept="image/*" capture="environment" class="hidden">
+      <input id="checkinGalleryFile" type="file" accept="image/*" class="hidden">
+      <input id="checkoutGalleryFile" type="file" accept="image/*" class="hidden">
       <div id="todayStatus" style="margin-top:14px"></div>
+    </div>
+
+    <div class="card">
+      <h2>Inventario de mi tienda</h2>
+      <p class="muted" id="empInvStore"></p>
+      <p class="muted small">Solo ves los productos EcoFlow de tu tienda. Registra entradas y salidas; el stock se actualiza al momento.</p>
+      <div id="empInvList"></div>
+      <h3 style="margin-top:16px">Registrar entrada / salida</h3>
+      <form id="empInvMovForm">
+        <label for="empInvMovProduct">Producto</label>
+        <select id="empInvMovProduct"></select>
+        <div class="grid2">
+          <div><label for="empInvMovType">Tipo</label><select id="empInvMovType"><option value="entrada">Entrada</option><option value="salida">Salida</option></select></div>
+          <div><label for="empInvMovQty">Cantidad *</label><input id="empInvMovQty" type="number" min="1" step="1" required placeholder="1"></div>
+        </div>
+        <label for="empInvMovNote">Nota (opcional)</label>
+        <input id="empInvMovNote" type="text" placeholder="Ej. Venta / Entrega / Devolución">
+        <button class="btn block" type="submit">Registrar movimiento</button>
+      </form>
+      <h3 style="margin-top:16px">Movimientos recientes de mi tienda</h3>
+      <div id="empInvMovList"></div>
     </div>
 
     <div class="card">
