@@ -67,29 +67,135 @@ function fileToDataUrl(file){
   });
 }
 function downscale(dataUrl){
-  return new Promise((resolve,reject)=>{
-    const img=new Image();
-    img.onload=async ()=>{
-      try{
-        // Respetar la orientación EXIF de la foto del teléfono: sin esto una
-        // foto vertical salía girada o recortada al dibujarla en el canvas.
-        // createImageBitmap con imageOrientation:'from-image' hornea la
-        // orientación real en los píxeles antes de guardar.
-        let src=img;
-        try{ if(window.createImageBitmap){ src=await createImageBitmap(img,{imageOrientation:'from-image'}); } }catch(e){ src=img; }
-        const sw=src.width||img.naturalWidth, sh=src.height||img.naturalHeight;
-        const maxW=1920;
-        const scale=Math.min(1, maxW/sw);
-        const w=Math.max(1, Math.round(sw*scale));
-        const h=Math.max(1, Math.round(sh*scale));
-        const c=document.createElement('canvas'); c.width=w; c.height=h;
-        c.getContext('2d').drawImage(src,0,0,w,h);
-        resolve(c.toDataURL('image/jpeg',0.92));
-      }catch(e){ reject(new Error('No se pudo procesar la foto. Intenta con otra imagen.')); }
-    };
-    img.onerror=()=>reject(new Error('No se pudo procesar la foto. Intenta con otra imagen.'));
-    img.src=dataUrl;
+  return new Promise(async (resolve,reject)=>{
+    try{
+      const {bitmap, width, height} = await orientedImage(dataUrl);
+      const maxW=1920;
+      const scale=Math.min(1, maxW/width);
+      const w=Math.max(1, Math.round(width*scale));
+      const h=Math.max(1, Math.round(height*scale));
+      const c=document.createElement('canvas'); c.width=w; c.height=h;
+      c.getContext('2d').drawImage(bitmap,0,0,w,h);
+      resolve(c.toDataURL('image/jpeg',0.92));
+    }catch(e){ reject(new Error('No se pudo procesar la foto. Intenta con otra imagen.')); }
   });
+}
+/* Carga la imagen respetando su orientación EXIF: sin esto una foto vertical
+   salía girada o recortada al dibujarla en el canvas. createImageBitmap con
+   imageOrientation:'from-image' hornea la orientación real en los píxeles
+   antes de guardar. */
+async function orientedImage(dataUrl){
+  const img=new Image();
+  await new Promise((res,rej)=>{ img.onload=res; img.onerror=()=>rej(new Error('No se pudo procesar la foto. Intenta con otra imagen.')); img.src=dataUrl; });
+  let src=img;
+  try{ if(window.createImageBitmap){ src=await createImageBitmap(img,{imageOrientation:'from-image'}); } }catch(e){ src=img; }
+  return {bitmap:src, width:src.width||img.naturalWidth, height:src.height||img.naturalHeight};
+}
+/* Lee la fecha/hora real en que se tomó la foto (EXIF DateTimeOriginal, tag
+   0x9003) de un JPEG. Devuelve "YYYY-MM-DDTHH:MM:SS" local o null si la foto
+   no trae EXIF (p.ej. captura de pantalla). */
+function exifDateTimeOriginal(dataUrl){
+  try{
+    const b64=(dataUrl.split(',')[1]||'');
+    const bin=atob(b64);
+    const bytes=new Uint8Array(bin.length);
+    for(let i=0;i<bin.length;i++) bytes[i]=bin.charCodeAt(i);
+    if(!(bytes[0]===0xFF && bytes[1]===0xD8)) return null; // no es JPEG
+    const dv=new DataView(bytes.buffer);
+    let off=2;
+    while(off+4<bytes.length){
+      if(bytes[off]!==0xFF){ off++; continue; }
+      const marker=bytes[off+1];
+      const segLen=(bytes[off+2]<<8)|bytes[off+3];
+      if(segLen<2) break;
+      if(marker===0xE1 && segLen>8 && bytes[off+4]===0x45 && bytes[off+5]===0x78 && bytes[off+6]===0x69 && bytes[off+7]===0x66){
+        const tiff=off+10;
+        const le=bytes[tiff]===0x49 && bytes[tiff+1]===0x49;
+        const get16=p=>dv.getUint16(p,le), get32=p=>dv.getUint32(p,le);
+        const readAscii=(p,n)=>{ let s=''; for(let i=0;i<n;i++){ const c=bytes[p+i]; if(!c) break; s+=String.fromCharCode(c); } return s; };
+        const readIfd=ifdOff=>{
+          const count=get16(tiff+ifdOff), entries={};
+          for(let i=0;i<count;i++){
+            const e=tiff+ifdOff+2+i*12;
+            const tag=get16(e), type=get16(e+2), cnt=get32(e+4);
+            const typeSize={1:1,2:1,3:2,4:4,5:8,7:1,9:4,10:8}[type]||1;
+            const valOff=(cnt*typeSize<=4) ? e+8 : tiff+get32(e+8);
+            entries[tag]={type,cnt,valOff};
+          }
+          return entries;
+        };
+        const ifd0=readIfd(get32(tiff+4));
+        if(!ifd0[0x8769]) return null;
+        const exif=readIfd(get32(ifd0[0x8769].valOff));
+        if(!exif[0x9003]) return null;
+        const raw=readAscii(exif[0x9003].valOff, exif[0x9003].cnt);
+        const m=/^(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})/.exec(raw);
+        if(!m) return null;
+        return m[1]+'-'+m[2]+'-'+m[3]+'T'+m[4]+':'+m[5]+':'+m[6];
+      }
+      off+=2+segLen;
+    }
+    return null;
+  }catch(e){ return null; }
+}
+function localIso(d){
+  const p=n=>String(n).padStart(2,'0');
+  return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'T'+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());
+}
+function fmtPhotoDateTime(iso){
+  if(!iso) return '';
+  const m=/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(iso);
+  return m ? m[3]+'/'+m[2]+'/'+m[1]+' '+m[4]+':'+m[5] : iso;
+}
+/* Marca de agua quemada en la foto: franja oscura al pie con texto blanco.
+   Se dibuja DESPUÉS de corregir la orientación y ANTES de codificar a JPEG,
+   así la marca queda dentro de la imagen que se guarda y que ve el cliente. */
+function drawWatermark(ctx, w, h, lines){
+  const bandH=Math.max(72, Math.round(h*0.075));
+  const y0=h-bandH, pad=Math.round(w*0.03), maxW=w-pad*2;
+  const fit=(text, startFs, bold)=>{
+    let fs=startFs;
+    ctx.font=(bold?'bold ':'')+fs+'px Arial, sans-serif';
+    while(fs>14 && ctx.measureText(text).width>maxW){ fs-=2; ctx.font=(bold?'bold ':'')+fs+'px Arial, sans-serif'; }
+    if(ctx.measureText(text).width>maxW){
+      while(text.length>3 && ctx.measureText(text+'…').width>maxW) text=text.slice(0,-1);
+      text=text+'…';
+    }
+    return {fs, text};
+  };
+  ctx.save();
+  ctx.fillStyle='rgba(0,0,0,0.68)';
+  ctx.fillRect(0, y0, w, bandH);
+  ctx.textAlign='left'; ctx.textBaseline='middle';
+  const l1=fit(lines[0], Math.max(22, Math.round(bandH*0.30)), true);
+  ctx.fillStyle='#fff'; ctx.font='bold '+l1.fs+'px Arial, sans-serif';
+  ctx.fillText(l1.text, pad, y0+bandH*0.30);
+  const l2=fit(lines[1], l1.fs, false);
+  ctx.fillStyle='#e5e7eb'; ctx.font=l2.fs+'px Arial, sans-serif';
+  ctx.fillText(l2.text, pad, y0+bandH*0.72);
+  ctx.restore();
+}
+/* Foto de check-in/check-out (cámara o galería): HEIC rechazado, orientación
+   EXIF corregida, marca de agua quemada y JPEG 0.92 máx 1920px.
+   meta: {name, store, lat, lng, source}. Devuelve {dataUrl, photoTakenAt}
+   donde photoTakenAt es el EXIF DateTimeOriginal si la foto lo trae, o la
+   hora del dispositivo al elegirla. */
+async function processCheckPhoto(file, meta){
+  const raw=await fileToDataUrl(file);
+  const takenAt=exifDateTimeOriginal(raw) || localIso(new Date());
+  const {bitmap, width, height}=await orientedImage(raw);
+  const maxW=1920;
+  const scale=Math.min(1, maxW/width);
+  const w=Math.max(1, Math.round(width*scale));
+  const h=Math.max(1, Math.round(height*scale));
+  const c=document.createElement('canvas'); c.width=w; c.height=h;
+  const ctx=c.getContext('2d');
+  ctx.drawImage(bitmap,0,0,w,h);
+  drawWatermark(ctx, w, h, [
+    meta.name+(meta.store?' · '+meta.store:''),
+    fmtPhotoDateTime(takenAt)+' · GPS '+Number(meta.lat).toFixed(6)+', '+Number(meta.lng).toFixed(6)+' · '+(meta.source==='galeria'?'Foto de galería':'Foto en vivo')
+  ]);
+  return {dataUrl:c.toDataURL('image/jpeg',0.92), photoTakenAt:takenAt};
 }
 async function processPhotoFile(file){
   const raw=await fileToDataUrl(file);
@@ -315,12 +421,25 @@ function renderAttendance(days){
       const kind = d.kind==='descanso' ? '<span class="badge pendiente">Día de descanso</span>' : d.kind==='capacitacion' ? '<span class="badge pendiente">Capacitación</span>' : '';
       const photos = (d.checkin_photo_key?'<img class="thumb" src="/api/uploads/'+esc(d.checkin_photo_key)+'" alt="Check-in" data-photo="/api/uploads/'+esc(d.checkin_photo_key)+'">':'')
         + (d.checkout_photo_key?' <img class="thumb" src="/api/uploads/'+esc(d.checkout_photo_key)+'" alt="Check-out" data-photo="/api/uploads/'+esc(d.checkout_photo_key)+'">':'');
+      // Origen de la foto (cámara en vivo o galería) y hora real de la foto;
+      // si difiere de la hora de registro, se muestran las dos.
+      const photoMetaLine=(label, source, takenAt, regTime)=>{
+        if(!source && !takenAt) return '';
+        const srcTxt=source==='galeria' ? '🖼️ Galería' : (source==='camara' ? '📸 Cámara' : 'Foto');
+        const hhmm=takenAt && takenAt.length>=16 ? takenAt.slice(11,16) : '';
+        let t=label+': '+srcTxt;
+        if(hhmm) t+=' · foto '+hhmm;
+        if(hhmm && regTime && hhmm!==regTime) t+=' (registro '+regTime+')';
+        return t;
+      };
+      const photoMeta=[photoMetaLine('Entrada', d.checkin_photo_source, d.checkin_photo_taken_at, d.checkin_time),
+        photoMetaLine('Salida', d.checkout_photo_source, d.checkout_photo_taken_at, d.checkout_time)].filter(Boolean).join('<br>');
       const loc = d.checkin_lat!=null ? '<a href="https://maps.google.com/?q='+d.checkin_lat+','+d.checkin_lng+'" target="_blank" rel="noopener">Ver entrada</a>'
         + (d.checkout_lat!=null ? '<br><a href="https://maps.google.com/?q='+d.checkout_lat+','+d.checkout_lng+'" target="_blank" rel="noopener">Ver salida</a>':'') : '—';
       return '<tr><td>'+fmtDate(d.date)+'<br>'+kind+(d.note?'<br><span class="muted small">'+esc(d.note)+'</span>':'')+'</td>'
         +'<td><strong>'+esc(d.employee_name||'')+'</strong><br><span class="muted">'+esc(storeLabel(d)||'—')+'</span></td>'
         +'<td>'+(d.checkin_time||'—')+'</td><td>'+(d.checkout_time||'—')+'</td>'
-        +'<td>'+loc+'</td><td>'+photos+'<br><button class="btn red small" type="button" data-del-att="'+d.id+'">Eliminar</button></td></tr>';
+        +'<td>'+loc+'</td><td>'+photos+(photoMeta?'<br><span class="muted small">'+photoMeta+'</span>':'')+'<br><button class="btn red small" type="button" data-del-att="'+d.id+'">Eliminar</button></td></tr>';
     }).join('')+'</tbody></table></div>';
 }
 $('#attFilterBtn').addEventListener('click', loadAttendance);
@@ -691,7 +810,7 @@ async function renderEmployee(){
   $('#empWelcome').textContent='Hola, '+(me.name||'');
   $('#empStoreLine').textContent=(me.position||'')+' · '+(me.store||'');
   initCheckinStore();
-  loadTodayStatus(); loadMyIncidences(); loadMyCredential();
+  loadTodayStatus(); loadMyIncidences(); loadMyCredential(); loadMyInventory();
 }
 async function loadTodayStatus(){
   try{
@@ -708,29 +827,35 @@ async function loadTodayStatus(){
       +'</div>';
   }catch(e){ /* no bloquea el resto */ }
 }
-async function doCheck(kind){
+async function doCheck(kind, source){
   const store = getCheckinStore();
   if(!store) return;
-  const input = kind==='checkin' ? $('#checkinFile') : $('#checkoutFile');
+  const input = source==='galeria'
+    ? (kind==='checkin' ? $('#checkinGalleryFile') : $('#checkoutGalleryFile'))
+    : (kind==='checkin' ? $('#checkinFile') : $('#checkoutFile'));
   input.value='';
   input.onchange=async ()=>{
     const f=input.files[0]; if(!f) return;
     try{
       showOk('Obteniendo tu ubicación…');
       const loc=await getLocation();
-      const dataUrl=await processPhotoFile(f);
-      const key=await uploadPhoto(dataUrl, kind);
+      const storeTxt=storeLabel({store_chain: store.store_chain, store_name: store.store_name});
+      // Marca de agua quemada en la foto antes de subirla (nombre, tienda,
+      // fecha/hora de la foto y GPS), igual para cámara y para galería.
+      const photo=await processCheckPhoto(f, {name: me.name, store: storeTxt, lat: loc.lat, lng: loc.lng, source});
+      const key=await uploadPhoto(photo.dataUrl, kind);
       const path = kind==='checkin' ? '/api/attendance/checkin' : '/api/attendance/checkout';
-      const r=await api(path,{method:'POST', body:JSON.stringify(Object.assign({employee_id:me.id, date:todayStr(), photo_key:key, lat:loc.lat, lng:loc.lng}, store))});
-      const t = kind==='checkin' ? (r.day&&r.day.checkin_time) : (r.day&&r.day.checkout_time);
-      showOk((kind==='checkin'?'Check-in registrado':'Check-out registrado')+(t?' a las '+t+' (hora del servidor).':''));
+      const r=await api(path,{method:'POST', body:JSON.stringify(Object.assign({employee_id:me.id, date:todayStr(), photo_key:key, lat:loc.lat, lng:loc.lng, photo_source:source, photo_taken_at:photo.photoTakenAt}, store))});
+      showOk((kind==='checkin'?'Check-in registrado':'Check-out registrado')+(r.time?' a las '+r.time+' (hora del servidor).':'.'));
       loadTodayStatus();
     }catch(err){ if(err.message!=='HEIC') showErr(err.message); }
   };
   input.click();
 }
-$('#checkinBtn').addEventListener('click', ()=>doCheck('checkin'));
-$('#checkoutBtn').addEventListener('click', ()=>doCheck('checkout'));
+$('#checkinBtn').addEventListener('click', ()=>doCheck('checkin','camara'));
+$('#checkinGalleryBtn').addEventListener('click', ()=>doCheck('checkin','galeria'));
+$('#checkoutBtn').addEventListener('click', ()=>doCheck('checkout','camara'));
+$('#checkoutGalleryBtn').addEventListener('click', ()=>doCheck('checkout','galeria'));
 async function doSpecial(kind){
   try{
     const locNote=$('#specialNote').value.trim();
@@ -770,6 +895,60 @@ async function loadMyCredential(){
     box.innerHTML='<div class="cred-wrap">'+credPreviewHTML(me, r.credential)+'</div>';
   }catch(e){ box.innerHTML='<p class="muted">No se pudo cargar tu credencial.</p>'; }
 }
+
+/* ---------- EMPLEADO: inventario de mi tienda (solo EcoFlow) ---------- */
+let empInvProducts = [];
+async function loadMyInventory(){
+  try{
+    const r=await api('/api/inventory/mine');
+    empInvProducts=r.products||[];
+    $('#empInvStore').textContent=r.store ? 'Tu tienda: '+r.store : '';
+    const sel=$('#empInvMovProduct');
+    sel.innerHTML=empInvProducts.length
+      ? empInvProducts.map(p=>'<option value="'+p.id+'">'+esc(p.name)+' (stock: '+p.quantity+')</option>').join('')
+      : '<option value="">Sin productos en tu tienda</option>';
+    renderMyInventory();
+    await loadMyInvMovements();
+  }catch(e){ $('#empInvList').innerHTML='<p class="muted">No se pudo cargar el inventario.</p>'; }
+}
+function renderMyInventory(){
+  const box=$('#empInvList');
+  if(!empInvProducts.length){ box.innerHTML='<div class="empty"><p>Aún no hay productos EcoFlow en tu tienda.<br>Pídele al administrador que los agregue.</p></div>'; return; }
+  box.innerHTML='<div class="table-wrap"><table><thead><tr><th>Producto</th><th>SKU / Modelo</th><th>Stock</th></tr></thead><tbody>'
+    + empInvProducts.map(p=>{
+      const low=p.quantity<=(p.min_stock||0)&&(p.min_stock||0)>0;
+      return '<tr><td><strong>'+esc(p.name)+'</strong>'+(low?'<br><span class="badge pendiente">Stock bajo</span>':'')+'</td>'
+        +'<td>'+esc(p.sku||'—')+'</td>'
+        +'<td><strong>'+p.quantity+'</strong>'+((p.min_stock||0)>0?' <span class="muted small">/ mín. '+p.min_stock+'</span>':'')+'</td></tr>';
+    }).join('')+'</tbody></table></div>';
+}
+async function loadMyInvMovements(){
+  try{
+    const r=await api('/api/inventory/mine/movements');
+    const list=r.movements||[];
+    const box=$('#empInvMovList');
+    if(!list.length){ box.innerHTML='<div class="empty"><p>Aún no hay movimientos en tu tienda.</p></div>'; return; }
+    box.innerHTML='<div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Producto</th><th>Tipo</th><th>Cant.</th><th>Quién</th></tr></thead><tbody>'
+      + list.map(m=>'<tr><td>'+fmtDate(m.date)+'</td><td>'+esc(m.product_name||'')+'</td>'
+        +'<td><span class="badge '+(m.type==='entrada'?'activo':'baja')+'">'+(m.type==='entrada'?'Entrada':'Salida')+'</span></td>'
+        +'<td><strong>'+(m.type==='entrada'?'+':'−')+m.quantity+'</strong></td>'
+        +'<td>'+esc(m.by_name||'')+(m.note?'<br><span class="muted small">'+esc(m.note)+'</span>':'')+'</td></tr>').join('')
+      +'</tbody></table></div>';
+  }catch(e){ /* no bloquea */ }
+}
+$('#empInvMovForm').addEventListener('submit', async e=>{
+  e.preventDefault();
+  const pid=$('#empInvMovProduct').value;
+  if(!pid) return showErr('No hay productos en tu tienda para mover.');
+  const qty=Number($('#empInvMovQty').value);
+  if(!qty||qty<1) return showErr('La cantidad debe ser mayor que cero.');
+  try{
+    await api('/api/inventory/mine/movements',{method:'POST', body:JSON.stringify({product_id:Number(pid), type:$('#empInvMovType').value, quantity:qty, note:$('#empInvMovNote').value.trim()})});
+    showOk('Movimiento registrado en tu tienda.');
+    $('#empInvMovForm').reset();
+    loadMyInventory();
+  }catch(err){ showErr(err.message); }
+});
 
 /* ---------- inicio ---------- */
 init();
