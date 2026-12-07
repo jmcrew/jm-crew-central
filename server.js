@@ -593,15 +593,20 @@ app.post('/api/inventory/movements', auth, needAdmin, async (req, res) => {
 // ---------------------------------------------------------------- inventarios del empleado (solo su tienda)
 // La tienda del empleado y la del producto se guardan como texto libre
 // ("Sam's Club Santa Fe" o solo "Santa Fe"), por eso el cruce es por nombre
-// normalizado: iguales, o una termina con la otra ("Santa Fe" = "Sam's Club
-// Santa Fe"). Nunca se expone ni se mueve stock de otra tienda.
+// normalizado: iguales, o todas las palabras de la más corta aparecen en la
+// más larga ("Office Depot Querétaro" y "Office Depot Juriquilla" están dentro
+// de "Office Depot Querétaro Juriquilla"). Nunca se expone ni se mueve stock
+// de otra tienda.
 function normStore(s) {
-  return String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim();
+  return String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
 }
 function storeMatches(empStore, prodStore) {
   const a = normStore(empStore), b = normStore(prodStore);
   if (!a || !b) return false;
-  return a === b || a.endsWith(b) || b.endsWith(a);
+  if (a === b) return true;
+  const wa = a.split(' '), wb = b.split(' ');
+  const [short, long] = wa.length <= wb.length ? [wa, wb] : [wb, wa];
+  return short.every(w => long.includes(w));
 }
 async function myStoreProducts(req) {
   const e = await db.get('SELECT * FROM employees WHERE id = ?', [req.session.employee_id]);
