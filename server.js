@@ -128,6 +128,11 @@ async function initDb() {
   // Migración: tienda elegida en el check-in (bases ya creadas antes de esta columna)
   await ensureColumn('attendance', 'store_chain', "TEXT DEFAULT ''");
   await ensureColumn('attendance', 'store_name', "TEXT DEFAULT ''");
+  // Migración: origen de la foto (cámara en vivo o galería) y hora real de la foto
+  await ensureColumn('attendance', 'checkin_photo_source', "TEXT DEFAULT ''");
+  await ensureColumn('attendance', 'checkin_photo_taken_at', "TEXT");
+  await ensureColumn('attendance', 'checkout_photo_source', "TEXT DEFAULT ''");
+  await ensureColumn('attendance', 'checkout_photo_taken_at', "TEXT");
 }
 
 // ---------------------------------------------------------------- helpers
@@ -362,6 +367,18 @@ app.get('/api/uploads/:key', async (req, res) => {
 });
 
 // ---------------------------------------------------------------- attendance
+// Origen de la foto: 'camara' (foto en vivo) o 'galeria' (elegida de la galería).
+// La hora de registro sigue siendo la hora del servidor; photo_taken_at es la
+// hora real de la foto (EXIF DateTimeOriginal o la hora del dispositivo).
+function photoMetaFromBody(body) {
+  const src = (body || {}).photo_source;
+  const taken = (body || {}).photo_taken_at;
+  return {
+    source: src === 'galeria' ? 'galeria' : 'camara',
+    takenAt: (typeof taken === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(taken)) ? taken : null,
+  };
+}
+
 app.post('/api/attendance/checkin', auth, async (req, res) => {
   const { employee_id, date, photo_key, lat, lng, store_chain = '', store_name = '' } = req.body || {};
   const empId = Number(employee_id);
@@ -380,11 +397,12 @@ app.post('/api/attendance/checkin', auth, async (req, res) => {
     if (existing.checkin_time) return sendErr(res, 400, 'Ya registraste tu entrada hoy');
   }
   const t = nowMX();
+  const pm = photoMetaFromBody(req.body);
   if (existing) {
-    await db.run('UPDATE attendance SET store_chain = ?, store_name = ?, checkin_time = ?, checkin_photo_key = ?, checkin_lat = ?, checkin_lng = ? WHERE id = ?', [chain, sname, t.time, photo_key, Number(lat), Number(lng), existing.id]);
+    await db.run('UPDATE attendance SET store_chain = ?, store_name = ?, checkin_time = ?, checkin_photo_key = ?, checkin_lat = ?, checkin_lng = ?, checkin_photo_source = ?, checkin_photo_taken_at = ? WHERE id = ?', [chain, sname, t.time, photo_key, Number(lat), Number(lng), pm.source, pm.takenAt, existing.id]);
   } else {
-    await db.run('INSERT INTO attendance (employee_id, date, kind, store_chain, store_name, checkin_time, checkin_photo_key, checkin_lat, checkin_lng) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      [empId, date, 'trabajo', chain, sname, t.time, photo_key, Number(lat), Number(lng)]);
+    await db.run('INSERT INTO attendance (employee_id, date, kind, store_chain, store_name, checkin_time, checkin_photo_key, checkin_lat, checkin_lng, checkin_photo_source, checkin_photo_taken_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [empId, date, 'trabajo', chain, sname, t.time, photo_key, Number(lat), Number(lng), pm.source, pm.takenAt]);
   }
   res.json({ ok: true, time: t.time, date: t.date });
 });
@@ -401,11 +419,12 @@ app.post('/api/attendance/checkout', auth, async (req, res) => {
   if (!photo) return sendErr(res, 400, 'La foto no se guardó, vuelve a subirla');
   const t = nowMX();
   const chain = String(store_chain || '').trim(), sname = String(store_name || '').trim();
+  const pm = photoMetaFromBody(req.body);
   if (chain && sname) {
     if (!['Office Depot', "Sam's Club"].includes(chain)) return sendErr(res, 400, 'La tienda debe ser Office Depot o Sam\'s Club');
-    await db.run('UPDATE attendance SET store_chain = ?, store_name = ?, checkout_time = ?, checkout_photo_key = ?, checkout_lat = ?, checkout_lng = ? WHERE id = ?', [chain, sname, t.time, photo_key, Number(lat), Number(lng), existing.id]);
+    await db.run('UPDATE attendance SET store_chain = ?, store_name = ?, checkout_time = ?, checkout_photo_key = ?, checkout_lat = ?, checkout_lng = ?, checkout_photo_source = ?, checkout_photo_taken_at = ? WHERE id = ?', [chain, sname, t.time, photo_key, Number(lat), Number(lng), pm.source, pm.takenAt, existing.id]);
   } else {
-    await db.run('UPDATE attendance SET checkout_time = ?, checkout_photo_key = ?, checkout_lat = ?, checkout_lng = ? WHERE id = ?', [t.time, photo_key, Number(lat), Number(lng), existing.id]);
+    await db.run('UPDATE attendance SET checkout_time = ?, checkout_photo_key = ?, checkout_lat = ?, checkout_lng = ?, checkout_photo_source = ?, checkout_photo_taken_at = ? WHERE id = ?', [t.time, photo_key, Number(lat), Number(lng), pm.source, pm.takenAt, existing.id]);
   }
   res.json({ ok: true, time: t.time, date: t.date });
 });
@@ -566,6 +585,68 @@ app.post('/api/inventory/movements', auth, needAdmin, async (req, res) => {
   const d = date || nowMX().date;
   await db.run('INSERT INTO inventory_movements (product_id, type, quantity, date, note, by_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
     [pid, type, qty, d, String(note || ''), String(by_name || ''), isoNow()]);
+  const delta = type === 'entrada' ? qty : -qty;
+  await db.run('UPDATE inventory_products SET quantity = quantity + ?, updated_at = ? WHERE id = ?', [delta, isoNow(), pid]);
+  res.json({ ok: true, product: await db.get('SELECT * FROM inventory_products WHERE id = ?', [pid]) });
+});
+
+// ---------------------------------------------------------------- inventarios del empleado (solo su tienda)
+// La tienda del empleado y la del producto se guardan como texto libre
+// ("Sam's Club Santa Fe" o solo "Santa Fe"), por eso el cruce es por nombre
+// normalizado: iguales, o una termina con la otra ("Santa Fe" = "Sam's Club
+// Santa Fe"). Nunca se expone ni se mueve stock de otra tienda.
+function normStore(s) {
+  return String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim();
+}
+function storeMatches(empStore, prodStore) {
+  const a = normStore(empStore), b = normStore(prodStore);
+  if (!a || !b) return false;
+  return a === b || a.endsWith(b) || b.endsWith(a);
+}
+async function myStoreProducts(req) {
+  const e = await db.get('SELECT * FROM employees WHERE id = ?', [req.session.employee_id]);
+  if (!e) return null;
+  const all = await db.all('SELECT * FROM inventory_products ORDER BY name');
+  return { employee: e, products: all.filter(p => storeMatches(e.store, p.store)) };
+}
+
+// Productos EcoFlow de la tienda asignada al empleado (solo lectura).
+app.get('/api/inventory/mine', auth, async (req, res) => {
+  if (req.session.role !== 'employee') return sendErr(res, 403, 'Solo para empleados');
+  const mine = await myStoreProducts(req);
+  if (!mine) return sendErr(res, 404, 'Empleado no encontrado');
+  res.json({ products: mine.products, store: mine.employee.store });
+});
+
+// Historial de movimientos de la tienda del empleado (con quién lo hizo).
+app.get('/api/inventory/mine/movements', auth, async (req, res) => {
+  if (req.session.role !== 'employee') return sendErr(res, 403, 'Solo para empleados');
+  const mine = await myStoreProducts(req);
+  if (!mine) return sendErr(res, 404, 'Empleado no encontrado');
+  const ids = new Set(mine.products.map(p => p.id));
+  const rows = await db.all(`SELECT m.*, p.name AS product_name, p.store AS store FROM inventory_movements m JOIN inventory_products p ON p.id = m.product_id ORDER BY m.date DESC, m.id DESC`);
+  res.json({ movements: rows.filter(m => ids.has(m.product_id)).slice(0, 50), store: mine.employee.store });
+});
+
+// Registrar entrada/salida en un producto de SU tienda. El empleado no puede
+// crear/editar/eliminar productos ni mover stock de otra tienda. La salida no
+// puede exceder el stock (misma regla que el admin). El nombre de quien lo
+// registra se toma de la sesión, no del cliente.
+app.post('/api/inventory/mine/movements', auth, async (req, res) => {
+  if (req.session.role !== 'employee') return sendErr(res, 403, 'Solo para empleados');
+  const { product_id, type, quantity, note = '' } = req.body || {};
+  const pid = Number(product_id);
+  if (!['entrada', 'salida'].includes(type)) return sendErr(res, 400, 'El movimiento debe ser entrada o salida');
+  const qty = Math.floor(Number(quantity) || 0);
+  if (qty <= 0) return sendErr(res, 400, 'La cantidad debe ser mayor que cero');
+  const e = await db.get('SELECT * FROM employees WHERE id = ?', [req.session.employee_id]);
+  if (!e) return sendErr(res, 404, 'Empleado no encontrado');
+  const p = await db.get('SELECT * FROM inventory_products WHERE id = ?', [pid]);
+  if (!p) return sendErr(res, 404, 'Producto no encontrado');
+  if (!storeMatches(e.store, p.store)) return sendErr(res, 403, 'Ese producto no es de tu tienda');
+  if (type === 'salida' && qty > p.quantity) return sendErr(res, 400, `No hay suficiente stock. Disponible: ${p.quantity}`);
+  await db.run('INSERT INTO inventory_movements (product_id, type, quantity, date, note, by_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    [pid, type, qty, nowMX().date, String(note || ''), e.name, isoNow()]);
   const delta = type === 'entrada' ? qty : -qty;
   await db.run('UPDATE inventory_products SET quantity = quantity + ?, updated_at = ? WHERE id = ?', [delta, isoNow(), pid]);
   res.json({ ok: true, product: await db.get('SELECT * FROM inventory_products WHERE id = ?', [pid]) });
