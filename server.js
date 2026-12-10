@@ -523,140 +523,6 @@ app.post('/api/credentials/:employee_id/status', auth, needAdmin, async (req, re
   res.json({ ok: true });
 });
 
-// ---------------------------------------------------------------- inventarios (solo productos EcoFlow, solo admin)
-app.get('/api/inventory', auth, needAdmin, async (req, res) => {
-  const products = await db.all('SELECT * FROM inventory_products ORDER BY store, name');
-  res.json({ products });
-});
-
-app.post('/api/inventory/products', auth, needAdmin, async (req, res) => {
-  const { name, sku = '', store = '', quantity = 0, min_stock = 0 } = req.body || {};
-  if (!name || !String(name).trim()) return sendErr(res, 400, 'El nombre del producto es obligatorio');
-  if (!store || !String(store).trim()) return sendErr(res, 400, 'La tienda es obligatoria');
-  const qty = Math.max(0, Math.floor(Number(quantity) || 0));
-  const r = await db.run(
-    'INSERT INTO inventory_products (name, sku, store, quantity, min_stock, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id',
-    [String(name).trim(), String(sku || '').trim(), String(store).trim(), qty, Math.max(0, Math.floor(Number(min_stock) || 0)), isoNow(), isoNow()]);
-  const product = await db.get('SELECT * FROM inventory_products WHERE id = ?', [r.lastID]);
-  if (qty > 0) {
-    await db.run('INSERT INTO inventory_movements (product_id, type, quantity, date, note, by_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      [product.id, 'entrada', qty, nowMX().date, 'Stock inicial', '', isoNow()]);
-  }
-  res.json({ ok: true, product });
-});
-
-app.put('/api/inventory/products/:id', auth, needAdmin, async (req, res) => {
-  const id = Number(req.params.id);
-  const p = await db.get('SELECT * FROM inventory_products WHERE id = ?', [id]);
-  if (!p) return sendErr(res, 404, 'Producto no encontrado');
-  const { name, sku, store, min_stock } = req.body || {};
-  await db.run('UPDATE inventory_products SET name = ?, sku = ?, store = ?, min_stock = ?, updated_at = ? WHERE id = ?',
-    [name ?? p.name, sku ?? p.sku, store ?? p.store, min_stock == null ? p.min_stock : Math.max(0, Math.floor(Number(min_stock) || 0)), isoNow(), id]);
-  res.json({ ok: true, product: await db.get('SELECT * FROM inventory_products WHERE id = ?', [id]) });
-});
-
-app.delete('/api/inventory/products/:id', auth, needAdmin, async (req, res) => {
-  const id = Number(req.params.id);
-  await db.run('DELETE FROM inventory_movements WHERE product_id = ?', [id]);
-  await db.run('DELETE FROM inventory_products WHERE id = ?', [id]);
-  res.json({ ok: true });
-});
-
-app.get('/api/inventory/movements', auth, needAdmin, async (req, res) => {
-  const { product_id, limit } = req.query;
-  let sql = `SELECT m.*, p.name AS product_name, p.store AS store FROM inventory_movements m JOIN inventory_products p ON p.id = m.product_id WHERE 1=1`;
-  const params = [];
-  if (product_id) { sql += ' AND m.product_id = ?'; params.push(Number(product_id)); }
-  sql += ' ORDER BY m.date DESC, m.id DESC';
-  const n = Math.min(200, Math.max(1, Number(limit) || 100));
-  const rows = await db.all(sql, params);
-  res.json({ movements: rows.slice(0, n) });
-});
-
-app.post('/api/inventory/movements', auth, needAdmin, async (req, res) => {
-  const { product_id, type, quantity, date, note = '', by_name = '' } = req.body || {};
-  const pid = Number(product_id);
-  if (!['entrada', 'salida'].includes(type)) return sendErr(res, 400, 'El movimiento debe ser entrada o salida');
-  const qty = Math.floor(Number(quantity) || 0);
-  if (qty <= 0) return sendErr(res, 400, 'La cantidad debe ser mayor que cero');
-  const p = await db.get('SELECT * FROM inventory_products WHERE id = ?', [pid]);
-  if (!p) return sendErr(res, 404, 'Producto no encontrado');
-  if (type === 'salida' && qty > p.quantity) return sendErr(res, 400, `No hay suficiente stock. Disponible: ${p.quantity}`);
-  const d = date || nowMX().date;
-  await db.run('INSERT INTO inventory_movements (product_id, type, quantity, date, note, by_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    [pid, type, qty, d, String(note || ''), String(by_name || ''), isoNow()]);
-  const delta = type === 'entrada' ? qty : -qty;
-  await db.run('UPDATE inventory_products SET quantity = quantity + ?, updated_at = ? WHERE id = ?', [delta, isoNow(), pid]);
-  res.json({ ok: true, product: await db.get('SELECT * FROM inventory_products WHERE id = ?', [pid]) });
-});
-
-// ---------------------------------------------------------------- inventarios del empleado (solo su tienda)
-// La tienda del empleado y la del producto se guardan como texto libre
-// ("Sam's Club Santa Fe" o solo "Santa Fe"), por eso el cruce es por nombre
-// normalizado: iguales, o todas las palabras de la más corta aparecen en la
-// más larga ("Office Depot Querétaro" y "Office Depot Juriquilla" están dentro
-// de "Office Depot Querétaro Juriquilla"). Nunca se expone ni se mueve stock
-// de otra tienda.
-function normStore(s) {
-  return String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
-}
-function storeMatches(empStore, prodStore) {
-  const a = normStore(empStore), b = normStore(prodStore);
-  if (!a || !b) return false;
-  if (a === b) return true;
-  const wa = a.split(' '), wb = b.split(' ');
-  const [short, long] = wa.length <= wb.length ? [wa, wb] : [wb, wa];
-  return short.every(w => long.includes(w));
-}
-async function myStoreProducts(req) {
-  const e = await db.get('SELECT * FROM employees WHERE id = ?', [req.session.employee_id]);
-  if (!e) return null;
-  const all = await db.all('SELECT * FROM inventory_products ORDER BY name');
-  return { employee: e, products: all.filter(p => storeMatches(e.store, p.store)) };
-}
-
-// Productos EcoFlow de la tienda asignada al empleado (solo lectura).
-app.get('/api/inventory/mine', auth, async (req, res) => {
-  if (req.session.role !== 'employee') return sendErr(res, 403, 'Solo para empleados');
-  const mine = await myStoreProducts(req);
-  if (!mine) return sendErr(res, 404, 'Empleado no encontrado');
-  res.json({ products: mine.products, store: mine.employee.store });
-});
-
-// Historial de movimientos de la tienda del empleado (con quién lo hizo).
-app.get('/api/inventory/mine/movements', auth, async (req, res) => {
-  if (req.session.role !== 'employee') return sendErr(res, 403, 'Solo para empleados');
-  const mine = await myStoreProducts(req);
-  if (!mine) return sendErr(res, 404, 'Empleado no encontrado');
-  const ids = new Set(mine.products.map(p => p.id));
-  const rows = await db.all(`SELECT m.*, p.name AS product_name, p.store AS store FROM inventory_movements m JOIN inventory_products p ON p.id = m.product_id ORDER BY m.date DESC, m.id DESC`);
-  res.json({ movements: rows.filter(m => ids.has(m.product_id)).slice(0, 50), store: mine.employee.store });
-});
-
-// Registrar entrada/salida en un producto de SU tienda. El empleado no puede
-// crear/editar/eliminar productos ni mover stock de otra tienda. La salida no
-// puede exceder el stock (misma regla que el admin). El nombre de quien lo
-// registra se toma de la sesión, no del cliente.
-app.post('/api/inventory/mine/movements', auth, async (req, res) => {
-  if (req.session.role !== 'employee') return sendErr(res, 403, 'Solo para empleados');
-  const { product_id, type, quantity, note = '' } = req.body || {};
-  const pid = Number(product_id);
-  if (!['entrada', 'salida'].includes(type)) return sendErr(res, 400, 'El movimiento debe ser entrada o salida');
-  const qty = Math.floor(Number(quantity) || 0);
-  if (qty <= 0) return sendErr(res, 400, 'La cantidad debe ser mayor que cero');
-  const e = await db.get('SELECT * FROM employees WHERE id = ?', [req.session.employee_id]);
-  if (!e) return sendErr(res, 404, 'Empleado no encontrado');
-  const p = await db.get('SELECT * FROM inventory_products WHERE id = ?', [pid]);
-  if (!p) return sendErr(res, 404, 'Producto no encontrado');
-  if (!storeMatches(e.store, p.store)) return sendErr(res, 403, 'Ese producto no es de tu tienda');
-  if (type === 'salida' && qty > p.quantity) return sendErr(res, 400, `No hay suficiente stock. Disponible: ${p.quantity}`);
-  await db.run('INSERT INTO inventory_movements (product_id, type, quantity, date, note, by_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    [pid, type, qty, nowMX().date, String(note || ''), e.name, isoNow()]);
-  const delta = type === 'entrada' ? qty : -qty;
-  await db.run('UPDATE inventory_products SET quantity = quantity + ?, updated_at = ? WHERE id = ?', [delta, isoNow(), pid]);
-  res.json({ ok: true, product: await db.get('SELECT * FROM inventory_products WHERE id = ?', [pid]) });
-});
-
 // ---------------------------------------------------------------- cuadro de pago / comprobantes
 app.post('/api/cuadro', auth, needAdmin, async (req, res) => {
   const { dataUrl } = req.body || {};
@@ -730,7 +596,29 @@ app.get('/api/concentrado', auth, needAdmin, async (req, res) => {
     const row = await db.get('SELECT data FROM assets WHERE key = ?', [key]);
     return row ? row.data : null;
   };
-  // Dimensiones reales de la imagen (sin confiar en la etiqueta) para no estirarla
+  // Dimensiones reales de la imagen (sin confiar en la etiqueta) para no estirarla.
+  // Orientación EXIF (tag 0x0112) de un JPEG: 1 = normal, 5-8 = girada 90°/270°.
+  // PowerPoint muestra la foto girada según este valor, así que las dimensiones
+  // que importan para colocarla son las mostradas, no las guardadas.
+  function jpegOrientation(b, segStart) {
+    try {
+      const segLen = b.readUInt16BE(segStart + 2);
+      if (segLen < 16) return 1;
+      if (b.toString('ascii', segStart + 4, segStart + 10) !== 'Exif\0\0') return 1;
+      const t = segStart + 10; // inicio del TIFF
+      const le = b.toString('ascii', t, t + 2) === 'II';
+      const u16 = (p) => (le ? b.readUInt16LE(p) : b.readUInt16BE(p));
+      const u32 = (p) => (le ? b.readUInt32LE(p) : b.readUInt32BE(p));
+      if (u16(t + 2) !== 42) return 1;
+      const ifd0 = t + u32(t + 4);
+      const n = u16(ifd0);
+      for (let k = 0; k < n; k++) {
+        const e = ifd0 + 2 + k * 12;
+        if (u16(e) === 0x0112) return u16(e + 8); // SHORT: el valor cabe en los 4 bytes
+      }
+    } catch { /* sin EXIF válido: se asume orientación normal */ }
+    return 1;
+  }
   function imageDims(dataUrl) {
     const m = /^data:image\/[a-zA-Z0-9.+-]+;base64,(.+)$/.exec(dataUrl || '');
     if (!m) return null;
@@ -739,17 +627,25 @@ app.get('/api/concentrado', auth, needAdmin, async (req, res) => {
       if (b[0] === 0x89 && b[1] === 0x50) return { w: b.readUInt32BE(16), h: b.readUInt32BE(20) }; // PNG
       if (b[0] === 0x47 && b[1] === 0x49) return { w: b.readUInt16LE(6), h: b.readUInt16LE(8) }; // GIF
       if (b[0] === 0xff && b[1] === 0xd8) { // JPEG: buscar marcador SOF
-        let i = 2;
+        let i = 2, dims = null, orient = 1;
         while (i + 9 < b.length) {
           if (b[i] !== 0xff) { i++; continue; }
           const marker = b[i + 1];
+          if (marker === 0xe1) { const o = jpegOrientation(b, i); if (o) orient = o; } // APP1 EXIF
           if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-            return { w: b.readUInt16BE(i + 7), h: b.readUInt16BE(i + 5) };
+            dims = { w: b.readUInt16BE(i + 7), h: b.readUInt16BE(i + 5) };
+            break;
           }
           const len = b.readUInt16BE(i + 2);
           i += 2 + len;
         }
-        return null;
+        if (!dims) return null;
+        // Foto guardada apaisada pero con EXIF de giro 90°/270°: PowerPoint la
+        // muestra girada (vertical). Sin este intercambio, el encaje "contain"
+        // la dimensionaba como apaisada y la foto se salía de su cuadro y se
+        // veía "cambiada de lugar" en el PowerPoint.
+        if (orient >= 5 && orient <= 8) return { w: dims.h, h: dims.w };
+        return dims;
       }
       if (b.toString('ascii', 0, 4) === 'RIFF' && b.toString('ascii', 8, 12) === 'WEBP') {
         if (b.toString('ascii', 12, 16) === 'VP8L') return { w: (b.readUInt16LE(21) & 0x3fff) + 1, h: (b.readUInt16LE(23) & 0x3fff) + 1 };
@@ -791,9 +687,13 @@ app.get('/api/concentrado', auth, needAdmin, async (req, res) => {
 
   const days = await db.all(
     `SELECT a.*, e.name AS employee_name, e.store AS store FROM attendance a JOIN employees e ON e.id = a.employee_id
-     WHERE a.date >= ? AND a.date <= ? ORDER BY a.date, e.name`, [start, end]);
+     WHERE a.date >= ? AND a.date <= ? ORDER BY a.date, e.name, a.id`, [start, end]);
   const byEmp = {};
   for (const d of days) { (byEmp[d.employee_id] = byEmp[d.employee_id] || { name: d.employee_name, store: d.store, days: [] }).days.push(d); }
+  // Los días de cada trabajador en orden cronológico explícito (por fecha y,
+  // a igualdad de fecha, por id): el orden de las diapositivas no debe depender
+  // del orden en que el motor devuelva las filas.
+  for (const emp of Object.values(byEmp)) emp.days.sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : x.id - y.id));
   // Orden del reporte: por trabajador, pero los trabajadores en el orden de su
   // PRIMER día en el periodo (cronológico), no por id ni por nombre. Antes el
   // Object.keys agrupaba por id y el 4 de diciembre salía antes que el 3.
