@@ -297,7 +297,6 @@ $('#adminTabs').addEventListener('click', e=>{
   $$('.tab-page').forEach(p=>p.classList.add('hidden'));
   $('#tab-'+b.dataset.tab).classList.remove('hidden');
   if(b.dataset.tab==='asistencia') loadAttendance();
-  if(b.dataset.tab==='inventarios') loadInventory();
   if(b.dataset.tab==='incidencias') loadAdminIncidences();
   if(b.dataset.tab==='concentrado') loadCuadroPreview();
 });
@@ -453,99 +452,6 @@ $('#attList').addEventListener('click', async e=>{
 function openPhoto(src){ $('#photoFull').src=src; $('#photoModal').classList.remove('hidden'); }
 $('#photoClose').addEventListener('click', ()=>{ $('#photoModal').classList.add('hidden'); $('#photoFull').src=''; });
 $('#photoModal').addEventListener('click', e=>{ if(e.target.id==='photoModal'){ $('#photoModal').classList.add('hidden'); $('#photoFull').src=''; } });
-
-/* ---------- ADMIN: inventarios (solo productos EcoFlow) ---------- */
-let invProducts = [];
-async function loadInventory(){
-  try{
-    const r = await api('/api/inventory');
-    invProducts = r.products || [];
-    if(!$('#invMovDate').value) $('#invMovDate').value = todayStr();
-    renderInventory();
-    await loadInvMovements();
-  }catch(e){ showErr(e.message); }
-}
-function renderInventory(){
-  const box = $('#invList');
-  const sel = $('#invMovProduct');
-  sel.innerHTML = invProducts.map(p=>'<option value="'+p.id+'">'+esc(p.name)+' — '+esc(p.store||'')+' (stock: '+p.quantity+')</option>').join('');
-  if(!invProducts.length){ box.innerHTML='<div class="empty"><div class="big">📦</div><p>Aún no hay productos EcoFlow en inventario.<br>Agrega el primero con el formulario de arriba.</p></div>'; return; }
-  box.innerHTML='<div class="table-wrap"><table><thead><tr><th>Producto</th><th>SKU / Modelo</th><th>Tienda</th><th>Stock</th><th></th></tr></thead><tbody>'
-    + invProducts.map(p=>{
-      const low = p.quantity <= (p.min_stock||0) && (p.min_stock||0) > 0;
-      return '<tr><td><strong>'+esc(p.name)+'</strong>'+(low?'<br><span class="badge pendiente">Stock bajo</span>':'')+'</td>'
-        +'<td>'+esc(p.sku||'—')+'</td><td>'+esc(p.store||'')+'</td>'
-        +'<td><strong>'+p.quantity+'</strong>'+((p.min_stock||0)>0?' <span class="muted small">/ mín. '+p.min_stock+'</span>':'')+'</td>'
-        +'<td><button class="btn small" type="button" data-inv-edit="'+p.id+'">Editar</button> '
-        +'<button class="btn red small" type="button" data-inv-del="'+p.id+'">Eliminar</button></td></tr>';
-    }).join('')+'</tbody></table></div>';
-}
-async function loadInvMovements(){
-  try{
-    const r = await api('/api/inventory/movements?limit=50');
-    const list = r.movements || [];
-    const box = $('#invMovList');
-    if(!list.length){ box.innerHTML='<div class="empty"><p>Aún no hay movimientos.</p></div>'; return; }
-    box.innerHTML='<div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Producto / Tienda</th><th>Tipo</th><th>Cantidad</th><th>Nota</th></tr></thead><tbody>'
-      + list.map(m=>'<tr><td>'+fmtDate(m.date)+'</td><td><strong>'+esc(m.product_name||'')+'</strong><br><span class="muted">'+esc(m.store||'')+'</span></td>'
-        +'<td><span class="badge '+(m.type==='entrada'?'activo':'baja')+'">'+(m.type==='entrada'?'Entrada':'Salida')+'</span></td>'
-        +'<td><strong>'+(m.type==='entrada'?'+':'−')+m.quantity+'</strong></td>'
-        +'<td>'+esc(m.note||'')+(m.by_name?'<br><span class="muted small">'+esc(m.by_name)+'</span>':'')+'</td></tr>').join('')
-      +'</tbody></table></div>';
-  }catch(e){ /* no bloquea la lista de productos */ }
-}
-$('#invForm').addEventListener('submit', async e=>{
-  e.preventDefault();
-  const payload = {
-    name: $('#invName').value.trim(), sku: $('#invSku').value.trim(), store: $('#invStore').value.trim(),
-    min_stock: $('#invMin').value==='' ? 0 : Number($('#invMin').value),
-    quantity: $('#invQty').value==='' ? 0 : Number($('#invQty').value)
-  };
-  if(!payload.name || !payload.store) return showErr('Completa el producto y la tienda.');
-  const editId = $('#invEditId').value;
-  try{
-    if(editId){
-      await api('/api/inventory/products/'+editId, {method:'PUT', body:JSON.stringify({name:payload.name, sku:payload.sku, store:payload.store, min_stock:payload.min_stock})});
-      showOk('Producto actualizado.');
-    } else {
-      await api('/api/inventory/products', {method:'POST', body:JSON.stringify(payload)});
-      showOk('Producto EcoFlow agregado al inventario.');
-    }
-    $('#invForm').reset(); $('#invEditId').value=''; $('#invSubmitBtn').textContent='Agregar producto'; $('#invCancelEdit').classList.add('hidden');
-    loadInventory();
-  }catch(err){ showErr(err.message); }
-});
-$('#invCancelEdit').addEventListener('click', ()=>{ $('#invForm').reset(); $('#invEditId').value=''; $('#invSubmitBtn').textContent='Agregar producto'; $('#invCancelEdit').classList.add('hidden'); });
-$('#invList').addEventListener('click', async e=>{
-  const b = e.target.closest('button'); if(!b) return;
-  const id = b.dataset.invEdit || b.dataset.invDel;
-  const p = invProducts.find(x=>String(x.id)===String(id)); if(!p) return;
-  if(b.dataset.invEdit){
-    $('#invEditId').value=p.id; $('#invName').value=p.name||''; $('#invSku').value=p.sku||'';
-    $('#invStore').value=p.store||''; $('#invMin').value=p.min_stock==null?'':p.min_stock; $('#invQty').value='';
-    $('#invSubmitBtn').textContent='Guardar cambios'; $('#invCancelEdit').classList.remove('hidden');
-    window.scrollTo({top:0,behavior:'smooth'});
-  } else if(b.dataset.invDel){
-    if(!confirm('¿Eliminar "'+p.name+'" de '+p.store+' y todos sus movimientos?')) return;
-    try{ await api('/api/inventory/products/'+p.id, {method:'DELETE'}); showOk('Producto eliminado.'); loadInventory(); }
-    catch(err){ showErr(err.message); }
-  }
-});
-$('#invMovForm').addEventListener('submit', async e=>{
-  e.preventDefault();
-  const pid = $('#invMovProduct').value;
-  if(!pid) return showErr('Primero agrega un producto al inventario.');
-  const qty = Number($('#invMovQty').value);
-  if(!qty || qty < 1) return showErr('La cantidad debe ser mayor que cero.');
-  try{
-    await api('/api/inventory/movements', {method:'POST', body:JSON.stringify({
-      product_id: Number(pid), type: $('#invMovType').value, quantity: qty,
-      date: $('#invMovDate').value || todayStr(), note: $('#invMovNote').value.trim(), by_name: $('#invMovBy').value.trim()})});
-    showOk('Movimiento registrado.');
-    $('#invMovForm').reset(); $('#invMovDate').value = todayStr();
-    loadInventory();
-  }catch(err){ showErr(err.message); }
-});
 
 /* ---------- ADMIN: incidencias ---------- */
 async function loadAdminIncidences(){
@@ -810,7 +716,7 @@ async function renderEmployee(){
   $('#empWelcome').textContent='Hola, '+(me.name||'');
   $('#empStoreLine').textContent=(me.position||'')+' · '+(me.store||'');
   initCheckinStore();
-  loadTodayStatus(); loadMyIncidences(); loadMyCredential(); loadMyInventory();
+  loadTodayStatus(); loadMyIncidences(); loadMyCredential();
 }
 async function loadTodayStatus(){
   try{
@@ -895,60 +801,6 @@ async function loadMyCredential(){
     box.innerHTML='<div class="cred-wrap">'+credPreviewHTML(me, r.credential)+'</div>';
   }catch(e){ box.innerHTML='<p class="muted">No se pudo cargar tu credencial.</p>'; }
 }
-
-/* ---------- EMPLEADO: inventario de mi tienda (solo EcoFlow) ---------- */
-let empInvProducts = [];
-async function loadMyInventory(){
-  try{
-    const r=await api('/api/inventory/mine');
-    empInvProducts=r.products||[];
-    $('#empInvStore').textContent=r.store ? 'Tu tienda: '+r.store : '';
-    const sel=$('#empInvMovProduct');
-    sel.innerHTML=empInvProducts.length
-      ? empInvProducts.map(p=>'<option value="'+p.id+'">'+esc(p.name)+' (stock: '+p.quantity+')</option>').join('')
-      : '<option value="">Sin productos en tu tienda</option>';
-    renderMyInventory();
-    await loadMyInvMovements();
-  }catch(e){ $('#empInvList').innerHTML='<p class="muted">No se pudo cargar el inventario.</p>'; }
-}
-function renderMyInventory(){
-  const box=$('#empInvList');
-  if(!empInvProducts.length){ box.innerHTML='<div class="empty"><p>Aún no hay productos EcoFlow en tu tienda.<br>Pídele al administrador que los agregue.</p></div>'; return; }
-  box.innerHTML='<div class="table-wrap"><table><thead><tr><th>Producto</th><th>SKU / Modelo</th><th>Stock</th></tr></thead><tbody>'
-    + empInvProducts.map(p=>{
-      const low=p.quantity<=(p.min_stock||0)&&(p.min_stock||0)>0;
-      return '<tr><td><strong>'+esc(p.name)+'</strong>'+(low?'<br><span class="badge pendiente">Stock bajo</span>':'')+'</td>'
-        +'<td>'+esc(p.sku||'—')+'</td>'
-        +'<td><strong>'+p.quantity+'</strong>'+((p.min_stock||0)>0?' <span class="muted small">/ mín. '+p.min_stock+'</span>':'')+'</td></tr>';
-    }).join('')+'</tbody></table></div>';
-}
-async function loadMyInvMovements(){
-  try{
-    const r=await api('/api/inventory/mine/movements');
-    const list=r.movements||[];
-    const box=$('#empInvMovList');
-    if(!list.length){ box.innerHTML='<div class="empty"><p>Aún no hay movimientos en tu tienda.</p></div>'; return; }
-    box.innerHTML='<div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Producto</th><th>Tipo</th><th>Cant.</th><th>Quién</th></tr></thead><tbody>'
-      + list.map(m=>'<tr><td>'+fmtDate(m.date)+'</td><td>'+esc(m.product_name||'')+'</td>'
-        +'<td><span class="badge '+(m.type==='entrada'?'activo':'baja')+'">'+(m.type==='entrada'?'Entrada':'Salida')+'</span></td>'
-        +'<td><strong>'+(m.type==='entrada'?'+':'−')+m.quantity+'</strong></td>'
-        +'<td>'+esc(m.by_name||'')+(m.note?'<br><span class="muted small">'+esc(m.note)+'</span>':'')+'</td></tr>').join('')
-      +'</tbody></table></div>';
-  }catch(e){ /* no bloquea */ }
-}
-$('#empInvMovForm').addEventListener('submit', async e=>{
-  e.preventDefault();
-  const pid=$('#empInvMovProduct').value;
-  if(!pid) return showErr('No hay productos en tu tienda para mover.');
-  const qty=Number($('#empInvMovQty').value);
-  if(!qty||qty<1) return showErr('La cantidad debe ser mayor que cero.');
-  try{
-    await api('/api/inventory/mine/movements',{method:'POST', body:JSON.stringify({product_id:Number(pid), type:$('#empInvMovType').value, quantity:qty, note:$('#empInvMovNote').value.trim()})});
-    showOk('Movimiento registrado en tu tienda.');
-    $('#empInvMovForm').reset();
-    loadMyInventory();
-  }catch(err){ showErr(err.message); }
-});
 
 /* ---------- inicio ---------- */
 init();

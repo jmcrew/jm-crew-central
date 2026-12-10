@@ -64,11 +64,10 @@
   <section id="adminPanel" class="hidden">
     <div class="card">
       <h2><span class="eyebrow">Administración</span>Panel de administración</h2>
-      <p class="muted">Gestiona empleados, asistencia, inventarios, incidencias y el concentrado quincenal.</p>
+      <p class="muted">Gestiona empleados, asistencia, incidencias y el concentrado quincenal.</p>
       <nav class="tabs" id="adminTabs">
         <button type="button" data-tab="empleados" class="active">Empleados</button>
         <button type="button" data-tab="asistencia">Asistencia</button>
-        <button type="button" data-tab="inventarios">Inventarios</button>
         <button type="button" data-tab="incidencias">Incidencias</button>
         <button type="button" data-tab="concentrado">Concentrado</button>
         <button type="button" data-tab="portales">Portales</button>
@@ -113,50 +112,6 @@
         <select id="attEmp"><option value="">Todos los empleados</option></select>
         <button id="attFilterBtn" class="btn block" type="button">Buscar asistencia</button>
         <div id="attList" style="margin-top:14px"></div>
-      </div>
-    </div>
-
-    <!-- Inventarios (solo productos EcoFlow) -->
-    <div id="tab-inventarios" class="tab-page hidden">
-      <div class="card">
-        <h2><span class="eyebrow">EcoFlow</span>Inventarios — Productos EcoFlow</h2>
-        <p class="muted">Solo productos EcoFlow, por tienda. Registra entradas y salidas para llevar el stock al día.</p>
-        <form id="invForm">
-          <div class="grid2">
-            <div><label for="invName">Producto EcoFlow *</label><input id="invName" required placeholder="Ej. EcoFlow DELTA 2"></div>
-            <div><label for="invSku">SKU / Modelo</label><input id="invSku" placeholder="Ej. DELTA2-1024"></div>
-            <div><label for="invStore">Tienda *</label><input id="invStore" required placeholder="Ej. Sam's Club Santa Fe"></div>
-            <div><label for="invMin">Stock mínimo (aviso)</label><input id="invMin" type="number" min="0" step="1" placeholder="0"></div>
-            <div><label for="invQty">Stock inicial</label><input id="invQty" type="number" min="0" step="1" placeholder="0"></div>
-          </div>
-          <input type="hidden" id="invEditId" value="">
-          <button class="btn block" type="submit" id="invSubmitBtn">Agregar producto</button>
-          <button class="btn ghost block hidden" type="button" id="invCancelEdit">Cancelar edición</button>
-        </form>
-      </div>
-      <div class="card">
-        <h2><span class="eyebrow">EcoFlow</span>Stock por tienda</h2>
-        <div id="invList"></div>
-      </div>
-      <div class="card">
-        <h2><span class="eyebrow">EcoFlow</span>Registrar movimiento</h2>
-        <form id="invMovForm">
-          <label for="invMovProduct">Producto</label>
-          <select id="invMovProduct"></select>
-          <div class="grid2">
-            <div><label for="invMovType">Tipo</label><select id="invMovType"><option value="entrada">Entrada</option><option value="salida">Salida</option></select></div>
-            <div><label for="invMovQty">Cantidad *</label><input id="invMovQty" type="number" min="1" step="1" required placeholder="1"></div>
-            <div><label for="invMovDate">Fecha</label><input id="invMovDate" type="date"></div>
-            <div><label for="invMovBy">Quién lo registra</label><input id="invMovBy" placeholder="Ej. Jannif Espinosa"></div>
-          </div>
-          <label for="invMovNote">Nota (opcional)</label>
-          <input id="invMovNote" type="text" placeholder="Ej. Entrega a tienda / Venta / Devolución">
-          <button class="btn block" type="submit">Registrar movimiento</button>
-        </form>
-      </div>
-      <div class="card">
-        <h2><span class="eyebrow">EcoFlow</span>Movimientos recientes</h2>
-        <div id="invMovList"></div>
       </div>
     </div>
 
@@ -315,26 +270,6 @@
       <div id="todayStatus" style="margin-top:14px"></div>
     </div>
 
-    <div class="card">
-      <h2>Inventario de mi tienda</h2>
-      <p class="muted" id="empInvStore"></p>
-      <p class="muted small">Solo ves los productos EcoFlow de tu tienda. Registra entradas y salidas; el stock se actualiza al momento.</p>
-      <div id="empInvList"></div>
-      <h3 style="margin-top:16px">Registrar entrada / salida</h3>
-      <form id="empInvMovForm">
-        <label for="empInvMovProduct">Producto</label>
-        <select id="empInvMovProduct"></select>
-        <div class="grid2">
-          <div><label for="empInvMovType">Tipo</label><select id="empInvMovType"><option value="entrada">Entrada</option><option value="salida">Salida</option></select></div>
-          <div><label for="empInvMovQty">Cantidad *</label><input id="empInvMovQty" type="number" min="1" step="1" required placeholder="1"></div>
-        </div>
-        <label for="empInvMovNote">Nota (opcional)</label>
-        <input id="empInvMovNote" type="text" placeholder="Ej. Venta / Entrega / Devolución">
-        <button class="btn block" type="submit">Registrar movimiento</button>
-      </form>
-      <h3 style="margin-top:16px">Movimientos recientes de mi tienda</h3>
-      <div id="empInvMovList"></div>
-    </div>
 
     <div class="card">
       <h2>Descanso / Capacitación</h2>
