@@ -236,6 +236,18 @@
     </div>
   </section>
 
+  <!-- ============ GASTOS VIEWER (admin) ============ -->
+  <section id="gastosView" class="card hidden">
+    <button class="btn ghost small" type="button" id="gastosBackBtn">&larr; Volver a empleados</button>
+    <h2>Comprobación de gastos</h2>
+    <p><strong id="gastosEmpName"></strong></p>
+    <p class="muted small">Comprobación y comprobantes que subió el empleado. Los que no traen datos de captura de cámara (fecha EXIF ni marca/modelo) se marcan para revisión; un comprobante idéntico a otro ya subido se rechaza automáticamente al subirlo.</p>
+    <h3>Formato de comprobación</h3>
+    <div id="gastosAdminComprobacion"></div>
+    <h3>Comprobantes de gastos</h3>
+    <div id="gastosAdminList"></div>
+  </section>
+
   <!-- ============ EMPLOYEE ============ -->
   <section id="empPanel" class="hidden">
     <div class="card">
@@ -303,6 +315,20 @@
         <button class="btn block" type="submit">Enviar incidencia</button>
       </form>
       <div id="myIncList" style="margin-top:14px"></div>
+    </div>
+
+    <div class="card">
+      <h2>Comprobación de gastos</h2>
+      <p class="muted">Sube tu formato de comprobación de gastos y los comprobantes de cada gasto. Van al final de tu reporte quincenal, después de tu recibo de nómina y comprobante de pago (esos los sube administración).</p>
+      <p class="muted small">📸 Cuando puedas, sube la <strong>foto del ticket o recibo físico</strong> (el papel), no una imagen descargada: la foto real ayuda a comprobar tu gasto sin problemas.</p>
+      <label for="comprobacionFile">Formato de comprobación de gastos</label>
+      <input id="comprobacionFile" type="file" accept="image/*">
+      <button id="comprobacionBtn" class="btn block" type="button">Subir comprobación</button>
+      <div id="comprobacionPreview" style="margin-top:14px"></div>
+      <label for="gastoFiles">Comprobantes de gastos (puedes elegir varios)</label>
+      <input id="gastoFiles" type="file" accept="image/*" multiple>
+      <button id="gastoBtn" class="btn block teal" type="button">Subir comprobantes de gastos</button>
+      <div id="gastosList" style="margin-top:14px"></div>
     </div>
 
     <div class="card">

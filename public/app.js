@@ -175,6 +175,28 @@ function drawWatermark(ctx, w, h, lines){
   ctx.fillText(l2.text, pad, y0+bandH*0.72);
   ctx.restore();
 }
+/* Marquita de referencia para tickets/comprobantes (gastos y comprobación):
+   SOLO una línea chiquita en la esquina inferior derecha, semitransparente y
+   sin franja. Es referencia interna de JM Crew, no debe tapar ni distraer:
+   la legibilidad del recibo manda. NO usar en fotos de asistencia: esas
+   llevan la franja completa de drawWatermark. */
+function drawTinyCornerWatermark(ctx, w, h, text){
+  let fs=Math.max(10, Math.min(24, Math.round(Math.min(w,h)*0.020)));
+  const pad=Math.max(6, Math.round(w*0.008));
+  const maxW=w*0.62;
+  ctx.save();
+  ctx.font=fs+'px Arial, sans-serif';
+  while(fs>9 && ctx.measureText(text).width>maxW){ fs-=1; ctx.font=fs+'px Arial, sans-serif'; }
+  if(ctx.measureText(text).width>maxW){
+    while(text.length>3 && ctx.measureText(text+'…').width>maxW) text=text.slice(0,-1);
+    text=text+'…';
+  }
+  ctx.textAlign='right'; ctx.textBaseline='bottom';
+  ctx.shadowColor='rgba(255,255,255,0.75)'; ctx.shadowBlur=3; ctx.shadowOffsetX=0; ctx.shadowOffsetY=0;
+  ctx.fillStyle='rgba(30,30,30,0.48)';
+  ctx.fillText(text, w-pad, h-pad);
+  ctx.restore();
+}
 /* Foto de check-in/check-out (cámara o galería): HEIC rechazado, orientación
    EXIF corregida, marca de agua quemada y JPEG 0.92 máx 1920px.
    meta: {name, store, lat, lng, source}. Devuelve {dataUrl, photoTakenAt}
@@ -201,6 +223,80 @@ async function processPhotoFile(file){
   const raw=await fileToDataUrl(file);
   return await downscale(raw);
 }
+/* Lee marca y modelo de cámara (EXIF Make 0x010F / Model 0x0110 del IFD0) de
+   un JPEG, junto con su DateTimeOriginal. Lo que la foto no traiga queda null
+   (p.ej. capturas de pantalla o recibos descargados de una app). */
+function exifCaptureMeta(dataUrl){
+  const out={datetime:exifDateTimeOriginal(dataUrl), make:null, model:null};
+  try{
+    const b64=(dataUrl.split(',')[1]||'');
+    const bin=atob(b64);
+    const bytes=new Uint8Array(bin.length);
+    for(let i=0;i<bin.length;i++) bytes[i]=bin.charCodeAt(i);
+    if(!(bytes[0]===0xFF && bytes[1]===0xD8)) return out; // no es JPEG
+    const dv=new DataView(bytes.buffer);
+    let off=2;
+    while(off+4<bytes.length){
+      if(bytes[off]!==0xFF){ off++; continue; }
+      const marker=bytes[off+1];
+      const segLen=(bytes[off+2]<<8)|bytes[off+3];
+      if(segLen<2) break;
+      if(marker===0xE1 && segLen>8 && bytes[off+4]===0x45 && bytes[off+5]===0x78 && bytes[off+6]===0x69 && bytes[off+7]===0x66){
+        const tiff=off+10;
+        const le=bytes[tiff]===0x49 && bytes[tiff+1]===0x49;
+        const get16=p=>dv.getUint16(p,le), get32=p=>dv.getUint32(p,le);
+        const readAscii=(p,n)=>{ let s=''; for(let i=0;i<n;i++){ const c=bytes[p+i]; if(!c) break; s+=String.fromCharCode(c); } return s.trim()||null; };
+        const ifd0=tiff+get32(tiff+4);
+        const count=get16(ifd0);
+        for(let i=0;i<count;i++){
+          const e=ifd0+2+i*12;
+          const tag=get16(e), cnt=get32(e+4);
+          if(tag!==0x010F && tag!==0x0110) continue;
+          const valOff=(cnt<=4) ? e+8 : tiff+get32(e+8); // ASCII: 1 byte por carácter
+          const val=readAscii(valOff, cnt);
+          if(tag===0x010F) out.make=val; else out.model=val;
+        }
+        return out;
+      }
+      off+=2+segLen;
+    }
+  }catch(e){ /* sin EXIF legible */ }
+  return out;
+}
+/* Foto de comprobación/gasto: los metadatos de captura se leen del archivo
+   ORIGINAL, antes de re-codificarlo (el canvas pierde el EXIF), y se mandan
+   al servidor para el control antifraude: hash contra duplicados y marca
+   "sin datos de captura" cuando la imagen no trae EXIF. La imagen guardada
+   lleva solo la marquita diminuta de esquina (drawTinyCornerWatermark),
+   nunca la franja de asistencia, para no tapar el contenido del recibo. */
+async function processGastoPhoto(file){
+  const raw=await fileToDataUrl(file);
+  const cap=exifCaptureMeta(raw);
+  /* Igual que downscale (orientación EXIF + máx 1920px + JPEG 0.92), pero con
+     la marquita diminuta de esquina en vez de la franja de asistencia. */
+  let dataUrl;
+  try{
+    const {bitmap, width, height}=await orientedImage(raw);
+    const scale=Math.min(1, 1920/width);
+    const w=Math.max(1, Math.round(width*scale));
+    const h=Math.max(1, Math.round(height*scale));
+    const c=document.createElement('canvas'); c.width=w; c.height=h;
+    const ctx=c.getContext('2d');
+    ctx.drawImage(bitmap,0,0,w,h);
+    const quien=(typeof me!=='undefined' && me && me.name) ? me.name : '';
+    drawTinyCornerWatermark(ctx, w, h, 'JM Crew'+(quien?' · '+quien:'')+' · '+fmtPhotoDateTime(localIso(new Date())));
+    dataUrl=c.toDataURL('image/jpeg',0.92);
+  }catch(e){ throw new Error('No se pudo procesar la foto. Intenta con otra imagen.'); }
+  return { dataUrl, capture:{
+    photo_source:'galeria',
+    photo_taken_at:cap.datetime||null,
+    exif_datetime:cap.datetime||null,
+    exif_make:cap.make||null,
+    exif_model:cap.model||null
+  }};
+}
+/* Marca visible para comprobantes sin datos de captura (revisión manual). */
+const sinExifBadge='<span class="badge alerta">⚠ Sin datos de captura — revisar</span>';
 async function uploadPhoto(dataUrl, kind){
   const r=await api('/api/upload',{method:'POST', body:JSON.stringify({dataUrl, kind})});
   return r.key;
@@ -221,6 +317,7 @@ function showScreen(name){
   $('#adminPanel').classList.toggle('hidden', name!=='admin');
   $('#empPanel').classList.toggle('hidden', name!=='employee');
   $('#credEditor').classList.add('hidden');
+  $('#gastosView').classList.add('hidden');
   $('#logoutBtn').classList.toggle('hidden', name==='login');
   clearBanners();
 }
@@ -328,6 +425,7 @@ function renderEmployees(){
       +'<button class="btn small '+(e.status==='activo'?'red':'green')+'" type="button" data-status="'+e.id+'" data-cur="'+e.status+'">'+(e.status==='activo'?'Dar de baja':'Reingreso')+'</button>'
       +'<button class="btn small ghost" type="button" data-newcode="'+e.id+'">Nuevo código</button>'
       +'<button class="btn small ghost" type="button" data-comprobante="'+e.id+'">Comprobante</button>'
+      +'<button class="btn small ghost" type="button" data-gastos="'+e.id+'">Ver gastos</button>'
       +'<button class="btn small teal" type="button" data-cred="'+e.id+'">Credencial</button>'
       +'<button class="btn small red" type="button" data-del-emp="'+e.id+'">Eliminar</button>'
       +'</div></div>';
@@ -336,7 +434,7 @@ function renderEmployees(){
 $('#empList').addEventListener('click', async e=>{
   const b=e.target.closest('button'); if(!b) return;
   if(b.dataset.copyCode){ try{ await navigator.clipboard.writeText(b.dataset.copyCode); showOk('Código copiado.'); }catch(_){ showErr('No se pudo copiar el código. Cópialo manualmente.'); } return; }
-  const id=b.dataset.edit||b.dataset.status||b.dataset.newcode||b.dataset.comprobante||b.dataset.cred||b.dataset.delEmp;
+  const id=b.dataset.edit||b.dataset.status||b.dataset.newcode||b.dataset.comprobante||b.dataset.cred||b.dataset.delEmp||b.dataset.gastos;
   const emp=employees.find(x=>String(x.id)===String(id)); if(!emp) return;
   if(b.dataset.delEmp){
     if(!confirm('¿Eliminar a '+emp.name+' y TODOS sus registros (asistencias, credencial, incidencias y comprobante)? Esta acción no se puede deshacer.')) return;
@@ -360,6 +458,8 @@ $('#empList').addEventListener('click', async e=>{
     catch(err){ showErr(err.message); }
   } else if(b.dataset.comprobante){
     openComprobanteUpload(emp);
+  } else if(b.dataset.gastos){
+    openGastosAdmin(emp);
   } else if(b.dataset.cred){
     openCredEditor(emp);
   }
@@ -381,6 +481,43 @@ $('#empForm').addEventListener('submit', async e=>{
     $('#empForm').reset(); $('#fEditId').value=''; $('#empSubmitBtn').textContent='Agregar empleado'; $('#empCancelEdit').classList.add('hidden');
     loadEmployees();
   }catch(err){ showErr(err.message); }
+});
+/* ADMIN: ver la comprobación y los comprobantes de gastos de un empleado,
+   con la marca antifraude "sin datos de captura" cuando aplique. El duplicado
+   exacto no se marca aquí: el servidor lo rechaza al momento de subirlo. */
+async function openGastosAdmin(emp){
+  $('#gastosEmpName').textContent=emp.name;
+  $('#gastosAdminComprobacion').innerHTML='<p class="muted">Cargando…</p>';
+  $('#gastosAdminList').innerHTML='';
+  $('#adminPanel').classList.add('hidden');
+  $('#gastosView').classList.remove('hidden');
+  window.scrollTo({top:0,behavior:'smooth'});
+  try{
+    const r=await api('/api/employees/'+emp.id+'/comprobacion');
+    $('#gastosAdminComprobacion').innerHTML = r.dataUrl
+      ? '<img src="'+r.dataUrl+'" alt="Comprobación de gastos" class="img-fit">'
+        +(r.sin_exif ? '<div style="margin-top:6px">'+sinExifBadge+'</div>' : '')
+      : '<p class="muted">Este empleado aún no sube su comprobación de gastos.</p>';
+  }catch(e){ $('#gastosAdminComprobacion').innerHTML='<p class="muted">No se pudo cargar la comprobación.</p>'; }
+  try{
+    const r=await api('/api/employees/'+emp.id+'/gastos');
+    const list=r.gastos||[];
+    const box=$('#gastosAdminList');
+    if(!list.length){ box.innerHTML='<p class="muted">Este empleado aún no sube comprobantes de gastos.</p>'; return; }
+    box.innerHTML='<p class="muted">Comprobantes de gastos ('+list.length+'):</p>'+list.map(g=>
+      '<span style="display:inline-block;margin:0 8px 8px 0;text-align:center;vertical-align:top">'
+      +'<img class="thumb" src="'+g.dataUrl+'" alt="Comprobante de gasto" data-photo-src="'+g.dataUrl+'"><br>'
+      +(g.sin_exif ? sinExifBadge : '')
+      +'</span>'
+    ).join('');
+  }catch(e){ $('#gastosAdminList').innerHTML='<p class="muted">No se pudieron cargar los comprobantes.</p>'; }
+}
+$('#gastosBackBtn').addEventListener('click', ()=>{ $('#gastosView').classList.add('hidden'); $('#adminPanel').classList.remove('hidden'); loadEmployees(); });
+$('#gastosAdminList').addEventListener('click', e=>{
+  const img=e.target.closest('img[data-photo-src]'); if(img) openPhoto(img.dataset.photoSrc);
+});
+$('#gastosAdminComprobacion').addEventListener('click', e=>{
+  const img=e.target.closest('img'); if(img && img.src) openPhoto(img.src);
 });
 function openComprobanteUpload(emp){
   const input=document.createElement('input'); input.type='file'; input.accept='image/*';
@@ -716,7 +853,7 @@ async function renderEmployee(){
   $('#empWelcome').textContent='Hola, '+(me.name||'');
   $('#empStoreLine').textContent=(me.position||'')+' · '+(me.store||'');
   initCheckinStore();
-  loadTodayStatus(); loadMyIncidences(); loadMyCredential();
+  loadTodayStatus(); loadMyIncidences(); loadMyCredential(); loadComprobacionGastos();
 }
 async function loadTodayStatus(){
   try{
@@ -801,6 +938,61 @@ async function loadMyCredential(){
     box.innerHTML='<div class="cred-wrap">'+credPreviewHTML(me, r.credential)+'</div>';
   }catch(e){ box.innerHTML='<p class="muted">No se pudo cargar tu credencial.</p>'; }
 }
+
+/* ---------- EMPLEADO: comprobación de gastos ---------- */
+async function loadComprobacionGastos(){
+  if(!me) return;
+  try{
+    const r=await api('/api/employees/'+me.id+'/comprobacion');
+    $('#comprobacionPreview').innerHTML = r.dataUrl
+      ? '<p class="muted">Tu comprobación actual (si subes otra, la reemplaza):</p><img src="'+r.dataUrl+'" alt="Comprobación de gastos" class="img-fit">'
+        +(r.sin_exif ? '<div style="margin-top:6px">'+sinExifBadge+'</div>' : '')
+      : '<p class="muted">Aún no subes tu comprobación de gastos.</p>';
+  }catch(e){ $('#comprobacionPreview').innerHTML=''; }
+  try{
+    const r=await api('/api/employees/'+me.id+'/gastos');
+    const list=r.gastos||[];
+    const box=$('#gastosList');
+    if(!list.length){ box.innerHTML='<p class="muted">Aún no subes comprobantes de gastos.</p>'; return; }
+    box.innerHTML='<p class="muted">Tus comprobantes de gastos ('+list.length+'):</p>'+list.map(g=>
+      '<span style="display:inline-block;margin:0 8px 8px 0;text-align:center;vertical-align:top">'
+      +'<img class="thumb" src="'+g.dataUrl+'" alt="Comprobante de gasto" data-photo-src="'+g.dataUrl+'"><br>'
+      +(g.sin_exif ? sinExifBadge+'<br>' : '')
+      +'<button class="btn red small" type="button" data-del-gasto="'+esc(g.key)+'">Borrar</button></span>'
+    ).join('');
+  }catch(e){ /* no bloquea el resto */ }
+}
+$('#comprobacionBtn').addEventListener('click', async ()=>{
+  const f=$('#comprobacionFile').files[0];
+  if(!f) return showErr('Elige primero la imagen de tu comprobación de gastos.');
+  try{
+    const photo=await processGastoPhoto(f);
+    await api('/api/employees/'+me.id+'/comprobacion',{method:'POST', body:JSON.stringify(Object.assign({dataUrl:photo.dataUrl}, photo.capture))});
+    $('#comprobacionFile').value='';
+    showOk('Comprobación de gastos guardada. Irá al final de tu reporte, después de tu recibo de nómina.');
+    loadComprobacionGastos();
+  }catch(err){ if(err.message!=='HEIC') showErr(err.message); }
+});
+$('#gastoBtn').addEventListener('click', async ()=>{
+  const files=Array.from($('#gastoFiles').files||[]);
+  if(!files.length) return showErr('Elige primero los comprobantes de tus gastos.');
+  try{
+    for(const f of files){
+      const photo=await processGastoPhoto(f);
+      await api('/api/employees/'+me.id+'/gastos',{method:'POST', body:JSON.stringify(Object.assign({dataUrl:photo.dataUrl}, photo.capture))});
+    }
+    $('#gastoFiles').value='';
+    showOk('Comprobantes de gastos subidos. Irán después de tu comprobación en el reporte.');
+    loadComprobacionGastos();
+  }catch(err){ if(err.message!=='HEIC') showErr(err.message); }
+});
+$('#gastosList').addEventListener('click', async e=>{
+  const img=e.target.closest('img[data-photo-src]'); if(img){ openPhoto(img.dataset.photoSrc); return; }
+  const b=e.target.closest('button[data-del-gasto]'); if(!b) return;
+  if(!confirm('¿Borrar este comprobante de gasto?')) return;
+  try{ await api('/api/employees/'+me.id+'/gastos/'+encodeURIComponent(b.dataset.delGasto),{method:'DELETE'}); showOk('Comprobante de gasto borrado.'); loadComprobacionGastos(); }
+  catch(err){ showErr(err.message); }
+});
 
 /* ---------- inicio ---------- */
 init();

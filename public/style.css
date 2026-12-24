@@ -115,6 +115,7 @@ p{margin:.4em 0}
 .badge.activo{background:var(--green-bg);color:var(--green)}
 .badge.baja{background:var(--red-bg);color:var(--red)}
 .badge.pendiente{background:var(--amber-bg);color:var(--amber)}
+.badge.alerta{background:var(--red-bg);color:var(--red)}
 .code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--navy-soft);color:var(--navy);border-radius:8px;padding:4px 9px;font-weight:700;letter-spacing:1px;font-size:.9rem}
 
 /* ---------- Tablas ---------- */
