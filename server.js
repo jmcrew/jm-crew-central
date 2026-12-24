@@ -133,6 +133,17 @@ async function initDb() {
   await ensureColumn('attendance', 'checkin_photo_taken_at', "TEXT");
   await ensureColumn('attendance', 'checkout_photo_source', "TEXT DEFAULT ''");
   await ensureColumn('attendance', 'checkout_photo_taken_at', "TEXT");
+  // Migración: integridad antifraude de comprobación/gastos — hash SHA-256 de
+  // la imagen y metadatos de captura (EXIF) en JSON, por asset.
+  await ensureColumn('assets', 'hash', 'TEXT');
+  await ensureColumn('assets', 'meta', 'TEXT');
+  // Backfill: calcular el hash de los gastos/comprobaciones subidos antes de
+  // esta migración, para que el control de duplicados también los cubra.
+  const pending = await db.all("SELECT key, data FROM assets WHERE kind IN ('gasto', 'comprobacion') AND (hash IS NULL OR hash = '')");
+  for (const r of pending) {
+    const h = hashDataUrl(r.data);
+    if (h) await db.run('UPDATE assets SET hash = ? WHERE key = ?', [h, r.key]);
+  }
 }
 
 // ---------------------------------------------------------------- helpers
@@ -189,6 +200,137 @@ function sniffImage(dataUrl) {
   else if (buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') ext = 'webp';
   if (!ext) return null;
   return { ext, mime: 'image/' + (ext === 'jpg' ? 'jpeg' : ext), size: buf.length };
+}
+
+// ------------------------------------------------- integridad de comprobantes
+// Hash SHA-256 de los bytes reales de la imagen (nunca de la etiqueta).
+function hashDataUrl(dataUrl) {
+  const m = /^data:image\/[a-zA-Z0-9.+-]+;base64,(.+)$/.exec(dataUrl || '');
+  if (!m) return null;
+  return crypto.createHash('sha256').update(Buffer.from(m[1], 'base64')).digest('hex');
+}
+
+// Lee los metadatos de captura EXIF de un JPEG: DateTimeOriginal (tag 0x9003
+// del IFD EXIF, apuntado por 0x8769), Make (0x010F) y Model (0x0110) del IFD0.
+// Devuelve null si la imagen no trae nada de eso (p.ej. una captura de
+// pantalla o un recibo generado/descargado, que no pasan por una cámara).
+function jpegExifCapture(buf) {
+  try {
+    if (!buf || buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+    let i = 2;
+    while (i + 9 < buf.length) {
+      if (buf[i] !== 0xff) { i++; continue; }
+      const marker = buf[i + 1];
+      const segLen = buf.readUInt16BE(i + 2);
+      if (segLen < 2) break;
+      if (marker === 0xe1 && buf.toString('ascii', i + 4, i + 10) === 'Exif\0\0') {
+        const t = i + 10; // inicio del TIFF (offsets relativos a t)
+        const le = buf.toString('ascii', t, t + 2) === 'II';
+        const u16 = (p) => (le ? buf.readUInt16LE(p) : buf.readUInt16BE(p));
+        const u32 = (p) => (le ? buf.readUInt32LE(p) : buf.readUInt32BE(p));
+        if (u16(t + 2) !== 42) return null;
+        const readIfd = (off) => {
+          const entries = {};
+          const n = u16(off);
+          for (let k = 0; k < n; k++) {
+            const e = off + 2 + k * 12;
+            const type = u16(e + 2), cnt = u32(e + 4);
+            const typeSize = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8 }[type] || 1;
+            const valOff = (cnt * typeSize <= 4) ? e + 8 : t + u32(e + 8);
+            entries[u16(e)] = { type, cnt, valOff };
+          }
+          return entries;
+        };
+        const ascii = (ent) => {
+          if (!ent) return null;
+          let s = '';
+          for (let k = 0; k < ent.cnt; k++) { const c = buf[ent.valOff + k]; if (!c) break; s += String.fromCharCode(c); }
+          return s.trim() || null;
+        };
+        const ifd0 = readIfd(t + u32(t + 4));
+        const out = { make: ascii(ifd0[0x010f]), model: ascii(ifd0[0x0110]), datetime: null };
+        if (ifd0[0x8769]) {
+          const exif = readIfd(t + u32(ifd0[0x8769].valOff));
+          const raw = ascii(exif[0x9003]);
+          const m = raw && /^(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})/.exec(raw);
+          if (m) out.datetime = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}`;
+        }
+        return (out.make || out.model || out.datetime) ? out : null;
+      }
+      i += 2 + segLen;
+    }
+  } catch { /* sin EXIF válido */ }
+  return null;
+}
+
+function cleanMetaStr(v, max = 80) {
+  return (typeof v === 'string' && v.trim()) ? v.trim().slice(0, max) : null;
+}
+
+// Junta los metadatos de captura de una foto de comprobación/gasto: los que
+// manda el cliente (leídos del archivo original ANTES de que el navegador lo
+// re-codifique, porque el canvas pierde el EXIF) y, como respaldo, los que se
+// pueden leer aquí de los bytes subidos. sin_exif/captura_dudosa: sin fecha
+// EXIF y sin marca/modelo de cámara. NO bloquea la subida (un recibo de Uber
+// descargado legítimamente no trae EXIF): solo marca el asset para revisión.
+function captureMetaForUpload(dataUrl, body) {
+  const b = body || {};
+  const pm = photoMetaFromBody(b);
+  const m = /^data:image\/[a-zA-Z0-9.+-]+;base64,(.+)$/.exec(dataUrl || '');
+  const serverExif = m ? jpegExifCapture(Buffer.from(m[1], 'base64')) : null;
+  const clientDt = (typeof b.exif_datetime === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(b.exif_datetime)) ? b.exif_datetime : null;
+  const meta = {
+    photo_source: pm.source,
+    photo_taken_at: pm.takenAt || clientDt,
+    exif_datetime: clientDt || (serverExif && serverExif.datetime) || null,
+    exif_make: cleanMetaStr(b.exif_make) || (serverExif && serverExif.make) || null,
+    exif_model: cleanMetaStr(b.exif_model) || (serverExif && serverExif.model) || null,
+  };
+  meta.sin_exif = !(meta.exif_datetime || meta.exif_make || meta.exif_model);
+  meta.captura_dudosa = meta.sin_exif;
+  return meta;
+}
+
+// Busca un gasto/comprobación ya guardado con el MISMO hash (imagen idéntica),
+// de cualquier empleado y cualquier periodo. excludeKey permite que la
+// comprobación única de un empleado se reemplace por sí misma.
+async function findDuplicateComprobante(hash, excludeKey) {
+  if (!hash) return null;
+  const row = await db.get(
+    "SELECT key, kind, created_at FROM assets WHERE hash = ? AND kind IN ('gasto', 'comprobacion') AND key <> ? ORDER BY created_at ASC LIMIT 1",
+    [hash, excludeKey || '']);
+  if (!row) return null;
+  const mm = /^(?:gasto|comprobacion)_(\d+)/.exec(row.key);
+  let employeeName = null;
+  if (mm) {
+    const e = await db.get('SELECT name FROM employees WHERE id = ?', [Number(mm[1])]);
+    if (e) employeeName = e.name;
+  }
+  return { key: row.key, kind: row.kind, created_at: row.created_at, employee_name: employeeName };
+}
+
+function duplicateError(dup) {
+  let msg = 'Este comprobante ya fue subido';
+  if (dup) {
+    if (dup.employee_name) msg += ` por ${dup.employee_name}`;
+    if (dup.created_at) msg += ` el ${String(dup.created_at).slice(0, 10)}`;
+  }
+  return msg + '. No se puede subir el mismo comprobante dos veces; si es otro gasto, sube su propio comprobante.';
+}
+
+// Vista de los metadatos de captura de un asset, para las respuestas de la API.
+function parseAssetMeta(row) {
+  let meta = {};
+  try { meta = (row && row.meta) ? JSON.parse(row.meta) : {}; } catch { meta = {}; }
+  return {
+    sin_exif: !!meta.sin_exif,
+    captura_dudosa: !!meta.captura_dudosa,
+    photo_source: meta.photo_source || null,
+    photo_taken_at: meta.photo_taken_at || null,
+    exif_datetime: meta.exif_datetime || null,
+    exif_make: meta.exif_make || null,
+    exif_model: meta.exif_model || null,
+  };
 }
 
 // ---------------------------------------------------------------- app
@@ -338,6 +480,8 @@ app.delete('/api/employees/:id', auth, needAdmin, async (req, res) => {
     [id, id]);
   for (const p of photos) { if (p.k) await db.run('DELETE FROM assets WHERE key = ?', [p.k]); }
   await db.run('DELETE FROM assets WHERE key = ?', ['comprobante_' + id]);
+  await db.run('DELETE FROM assets WHERE key = ?', ['comprobacion_' + id]);
+  for (const g of await listGastoAssets(id)) await db.run('DELETE FROM assets WHERE key = ?', [g.key]);
   await db.run('DELETE FROM attendance WHERE employee_id = ?', [id]);
   await db.run('DELETE FROM credentials WHERE employee_id = ?', [id]);
   await db.run('DELETE FROM incidences WHERE employee_id = ?', [id]);
@@ -559,6 +703,88 @@ app.get('/api/employees/:id/comprobante', auth, async (req, res) => {
   res.json({ dataUrl: row ? row.data : null });
 });
 
+// ---------------------------------------------------------------- comprobación de gastos (la sube el empleado)
+// El formato de comprobación es una sola imagen por empleado (se reemplaza al
+// subir otra): clave 'comprobacion_<empId>'. Cada comprobante de gasto es su
+// propia imagen: clave 'gasto_<empId>_<millis>', kind 'gasto', con created_at
+// para poder ordenarlos cronológicamente en el concentrado.
+function canAccessEmployee(req, empId) {
+  return req.session.role === 'admin' || (req.session.role === 'employee' && req.session.employee_id === empId);
+}
+async function upsertAsset(key, dataUrl, kind, integrity) {
+  const hash = integrity ? integrity.hash : null;
+  const meta = integrity ? JSON.stringify(integrity.meta) : null;
+  if (usePg) {
+    await db.run('INSERT INTO assets (key, data, kind, created_at, hash, meta) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, hash = EXCLUDED.hash, meta = EXCLUDED.meta', [key, dataUrl, kind, isoNow(), hash, meta]);
+  } else {
+    await db.run('INSERT INTO assets (key, data, kind, created_at, hash, meta) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET data = excluded.data, hash = excluded.hash, meta = excluded.meta', [key, dataUrl, kind, isoNow(), hash, meta]);
+  }
+}
+async function listGastoAssets(empId) {
+  const prefix = 'gasto_' + empId + '_';
+  const rows = await db.all("SELECT key, data, created_at, hash, meta FROM assets WHERE kind = 'gasto'");
+  return rows
+    .filter(r => String(r.key).startsWith(prefix))
+    .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')) || String(a.key).localeCompare(String(b.key)));
+}
+
+app.post('/api/employees/:id/comprobacion', auth, async (req, res) => {
+  const empId = Number(req.params.id);
+  if (!canAccessEmployee(req, empId)) return sendErr(res, 403, 'Solo puedes subir tu propia comprobación de gastos');
+  const { dataUrl } = req.body || {};
+  const info = sniffImage(dataUrl);
+  if (!info) return sendErr(res, 400, 'La comprobación no es una imagen válida (JPG, PNG, GIF o WebP)');
+  const key = 'comprobacion_' + empId;
+  const hash = hashDataUrl(dataUrl);
+  const dup = await findDuplicateComprobante(hash, key);
+  if (dup) return sendErr(res, 409, duplicateError(dup));
+  const meta = captureMetaForUpload(dataUrl, req.body);
+  await upsertAsset(key, dataUrl, 'comprobacion', { hash, meta });
+  res.json({ ok: true, sin_exif: meta.sin_exif });
+});
+
+app.get('/api/employees/:id/comprobacion', auth, async (req, res) => {
+  const empId = Number(req.params.id);
+  if (!canAccessEmployee(req, empId)) return sendErr(res, 403, 'No tienes permiso para esto');
+  const row = await db.get('SELECT data, created_at, meta FROM assets WHERE key = ?', ['comprobacion_' + empId]);
+  if (!row) return res.json({ dataUrl: null });
+  res.json({ dataUrl: row.data, created_at: row.created_at, ...parseAssetMeta(row) });
+});
+
+app.post('/api/employees/:id/gastos', auth, async (req, res) => {
+  const empId = Number(req.params.id);
+  if (!canAccessEmployee(req, empId)) return sendErr(res, 403, 'Solo puedes subir tus propios comprobantes de gastos');
+  const { dataUrl } = req.body || {};
+  const info = sniffImage(dataUrl);
+  if (!info) return sendErr(res, 400, 'El comprobante de gasto no es una imagen válida (JPG, PNG, GIF o WebP)');
+  const hash = hashDataUrl(dataUrl);
+  const dup = await findDuplicateComprobante(hash, null);
+  if (dup) return sendErr(res, 409, duplicateError(dup));
+  const meta = captureMetaForUpload(dataUrl, req.body);
+  const created = isoNow();
+  const key = 'gasto_' + empId + '_' + Date.now();
+  await db.run('INSERT INTO assets (key, data, kind, created_at, hash, meta) VALUES (?, ?, ?, ?, ?, ?)', [key, dataUrl, 'gasto', created, hash, JSON.stringify(meta)]);
+  res.json({ ok: true, key, created_at: created, sin_exif: meta.sin_exif });
+});
+
+app.get('/api/employees/:id/gastos', auth, async (req, res) => {
+  const empId = Number(req.params.id);
+  if (!canAccessEmployee(req, empId)) return sendErr(res, 403, 'No tienes permiso para esto');
+  const gastos = await listGastoAssets(empId);
+  res.json({ gastos: gastos.map(g => ({ key: g.key, created_at: g.created_at, dataUrl: g.data, ...parseAssetMeta(g) })) });
+});
+
+app.delete('/api/employees/:id/gastos/:key', auth, async (req, res) => {
+  const empId = Number(req.params.id);
+  if (!canAccessEmployee(req, empId)) return sendErr(res, 403, 'Solo puedes borrar tus propios comprobantes de gastos');
+  const key = String(req.params.key || '');
+  if (!key.startsWith('gasto_' + empId + '_')) return sendErr(res, 404, 'Comprobante de gasto no encontrado');
+  const row = await db.get("SELECT key FROM assets WHERE key = ? AND kind = 'gasto'", [key]);
+  if (!row) return sendErr(res, 404, 'Comprobante de gasto no encontrado');
+  await db.run('DELETE FROM assets WHERE key = ?', [key]);
+  res.json({ ok: true });
+});
+
 // ---------------------------------------------------------------- concentrado PowerPoint
 app.get('/api/concentrado', auth, needAdmin, async (req, res) => {
   const { start, end, label } = req.query;
@@ -730,9 +956,28 @@ app.get('/api/concentrado', auth, needAdmin, async (req, res) => {
     const comp = await db.get('SELECT data FROM assets WHERE key = ?', ['comprobante_' + empId]);
     if (comp) {
       const s = pptx.addSlide();
-      s.addText(`Comprobante de pago – ${emp.name}`, { x: 0.6, y: 0.3, w: 12.1, h: 0.6, fontSize: 24, bold: true });
+      s.addText(`Recibo de nómina y comprobante de pago – ${emp.name}`, { x: 0.6, y: 0.3, w: 12.1, h: 0.6, fontSize: 24, bold: true });
       s.addText('Comprobante de pago y recibo de nómina como evidencia de cumplimiento de pago y prestaciones.', { x: 0.6, y: 0.95, w: 12.1, h: 0.5, fontSize: 15, color: '444444' });
       addPhoto(s, comp.data, 0.6, 1.6, 12.1, 5.5);
+    }
+    // Comprobación de gastos del trabajador (la sube el propio empleado),
+    // después del recibo de nómina y comprobante de pago.
+    const comprob = await db.get('SELECT data FROM assets WHERE key = ?', ['comprobacion_' + empId]);
+    if (comprob) {
+      const s = pptx.addSlide();
+      s.addText(`Comprobación de gastos – ${emp.name}`, { x: 0.6, y: 0.3, w: 12.1, h: 0.6, fontSize: 24, bold: true });
+      addPhoto(s, comprob.data, 0.6, 1.1, 12.1, 6.0);
+    }
+    // Comprobantes de gastos individuales, después de la comprobación:
+    // ordenados por fecha de subida, 4 por hoja en cuadrícula 2x2.
+    const gastos = await listGastoAssets(Number(empId));
+    for (let i = 0; i < gastos.length; i += 4) {
+      const s = pptx.addSlide();
+      s.addText(`Gastos – ${emp.name}`, { x: 0.6, y: 0.3, w: 12.1, h: 0.6, fontSize: 24, bold: true });
+      const cells = [[0.6, 1.1], [6.93, 1.1], [0.6, 4.15], [6.93, 4.15]];
+      gastos.slice(i, i + 4).forEach((g, j) => {
+        addPhoto(s, g.data, cells[j][0], cells[j][1], 5.8, 2.9);
+      });
     }
   }
 
@@ -751,7 +996,7 @@ app.get('/api/backup', auth, needAdmin, async (req, res) => {
   const credentials = await db.all('SELECT * FROM credentials ORDER BY employee_id');
   const inventory_products = await db.all('SELECT * FROM inventory_products ORDER BY id');
   const inventory_movements = await db.all('SELECT * FROM inventory_movements ORDER BY id');
-  const assets = await db.all("SELECT key, data, kind FROM assets WHERE kind IN ('cuadro', 'comprobante')");
+  const assets = await db.all("SELECT key, data, kind FROM assets WHERE kind IN ('cuadro', 'comprobante', 'comprobacion', 'gasto')");
   res.set('Content-Type', 'application/json');
   res.set('Content-Disposition', 'attachment; filename="jm-crew-central-backup-v1.json"');
   res.json({ format: 'jm-crew-central-backup-v1', exported_at: isoNow(), employees, attendance, incidences, credentials, inventory_products, inventory_movements, assets });
