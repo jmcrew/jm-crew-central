@@ -107,6 +107,60 @@ CREATE TABLE IF NOT EXISTS inventory_movements (
   quantity INTEGER NOT NULL, date TEXT NOT NULL,
   note TEXT DEFAULT '', by_name TEXT DEFAULT '', created_at TEXT
 );
+-- Evidencia de afluencia: fotos que sube el promotor como evidencia de la
+-- afluencia de gente en su tienda. La foto vive en assets (kind 'afluencia',
+-- clave 'afluencia_<empId>_<millis>'); esta tabla guarda a qué empleado,
+-- fecha y tienda del día pertenece, para agruparlas al final del reporte.
+CREATE TABLE IF NOT EXISTS afluencia_evidencias (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  employee_id INTEGER NOT NULL, date TEXT NOT NULL,
+  photo_key TEXT NOT NULL,
+  store_chain TEXT DEFAULT '', store_name TEXT DEFAULT '',
+  created_at TEXT
+);
+-- Monitoreo de afluencia (Fase 1): conteos de 5 minutos anclados a la hora
+-- reloj, uno por hora, dentro de la entrada/salida reales y fuera de la
+-- comida. Es COMPLEMENTARIO a la evidencia fotográfica de arriba, no la
+-- sustituye. La comida la elige el promotor cada día (exactamente 1 hora) y
+-- cada selección/cambio queda en el log; el cambio NO es retroactivo: los
+-- registros ya guardados nunca se borran ni se esconden por mover la comida.
+CREATE TABLE IF NOT EXISTS monitoreo_comidas (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  employee_id INTEGER NOT NULL, date TEXT NOT NULL,
+  meal_start TEXT NOT NULL, meal_end TEXT NOT NULL,
+  created_at TEXT, updated_at TEXT,
+  UNIQUE(employee_id, date)
+);
+CREATE TABLE IF NOT EXISTS monitoreo_comida_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  employee_id INTEGER NOT NULL, date TEXT NOT NULL,
+  old_start TEXT, new_start TEXT NOT NULL,
+  changed_by TEXT DEFAULT '', created_at TEXT
+);
+-- Un registro por empleado+fecha+periodo (clave única = idempotencia de la
+-- sincronización offline). status: 'completado' (con count) u 'omitido'
+-- (con motivo del catálogo y su etiqueta de reporte). El promotor no edita
+-- después de guardar: solo el admin corrige, y cada corrección se audita en
+-- monitoreo_correcciones.
+CREATE TABLE IF NOT EXISTS monitoreo_conteos (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  employee_id INTEGER NOT NULL, date TEXT NOT NULL,
+  period_start TEXT NOT NULL, period_end TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'completado',
+  count INTEGER,
+  omit_reason TEXT DEFAULT '', omit_note TEXT DEFAULT '', omit_tag TEXT DEFAULT '',
+  store_chain TEXT DEFAULT '', store_name TEXT DEFAULT '',
+  client_key TEXT DEFAULT '', source TEXT DEFAULT 'online',
+  created_at TEXT, updated_at TEXT,
+  UNIQUE(employee_id, date, period_start)
+);
+CREATE TABLE IF NOT EXISTS monitoreo_correcciones (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  conteo_id INTEGER NOT NULL,
+  employee_id INTEGER NOT NULL, date TEXT NOT NULL, period_start TEXT NOT NULL,
+  field TEXT NOT NULL, old_value TEXT, new_value TEXT,
+  changed_by TEXT DEFAULT 'admin', created_at TEXT
+);
 `;
 const SCHEMA_PG = SCHEMA_SQLITE
   .replace(/INTEGER PRIMARY KEY AUTOINCREMENT/g, 'SERIAL PRIMARY KEY')
@@ -137,6 +191,9 @@ async function initDb() {
   // la imagen y metadatos de captura (EXIF) en JSON, por asset.
   await ensureColumn('assets', 'hash', 'TEXT');
   await ensureColumn('assets', 'meta', 'TEXT');
+  // Migración: interruptor del módulo Monitoreo de afluencia por empleado
+  // (default activo; el admin lo apaga por empleado sin programador).
+  await ensureColumn('employees', 'monitoreo_enabled', 'INTEGER DEFAULT 1');
   // Backfill: calcular el hash de los gastos/comprobaciones subidos antes de
   // esta migración, para que el control de duplicados también los cubra.
   const pending = await db.all("SELECT key, data FROM assets WHERE kind IN ('gasto', 'comprobacion') AND (hash IS NULL OR hash = '')");
@@ -398,7 +455,7 @@ app.post('/api/admin/change-password', auth, needAdmin, async (req, res) => {
 // ---------------------------------------------------------------- employees
 function publicEmployee(e) {
   if (!e) return null;
-  return { id: e.id, name: e.name, position: e.position, store: e.store, salary_base: e.salary_base, commission: e.commission, start_date: e.start_date, code: e.code, status: e.status, created_at: e.created_at };
+  return { id: e.id, name: e.name, position: e.position, store: e.store, salary_base: e.salary_base, commission: e.commission, start_date: e.start_date, code: e.code, status: e.status, created_at: e.created_at, monitoreo_enabled: e.monitoreo_enabled == null ? true : !!e.monitoreo_enabled };
 }
 
 app.post('/api/employee/login', async (req, res) => {
@@ -482,6 +539,14 @@ app.delete('/api/employees/:id', auth, needAdmin, async (req, res) => {
   await db.run('DELETE FROM assets WHERE key = ?', ['comprobante_' + id]);
   await db.run('DELETE FROM assets WHERE key = ?', ['comprobacion_' + id]);
   for (const g of await listGastoAssets(id)) await db.run('DELETE FROM assets WHERE key = ?', [g.key]);
+  for (const ev of await db.all('SELECT photo_key FROM afluencia_evidencias WHERE employee_id = ?', [id])) {
+    if (ev.photo_key) await db.run('DELETE FROM assets WHERE key = ?', [ev.photo_key]);
+  }
+  await db.run('DELETE FROM afluencia_evidencias WHERE employee_id = ?', [id]);
+  await db.run('DELETE FROM monitoreo_conteos WHERE employee_id = ?', [id]);
+  await db.run('DELETE FROM monitoreo_comidas WHERE employee_id = ?', [id]);
+  await db.run('DELETE FROM monitoreo_comida_log WHERE employee_id = ?', [id]);
+  await db.run('DELETE FROM monitoreo_correcciones WHERE employee_id = ?', [id]);
   await db.run('DELETE FROM attendance WHERE employee_id = ?', [id]);
   await db.run('DELETE FROM credentials WHERE employee_id = ?', [id]);
   await db.run('DELETE FROM incidences WHERE employee_id = ?', [id]);
@@ -785,6 +850,603 @@ app.delete('/api/employees/:id/gastos/:key', auth, async (req, res) => {
   res.json({ ok: true });
 });
 
+// ---------------------------------------------------------------- evidencia de afluencia
+// Fotos que sube el promotor como evidencia de la afluencia de gente en su
+// tienda. Siguen el mismo patrón que los comprobantes de gastos: la imagen es
+// un asset kind 'afluencia' con clave 'afluencia_<empId>_<millis>', con hash
+// y metadatos de captura (EXIF) guardados, y su fila en afluencia_evidencias
+// liga la foto con el empleado, la fecha y la tienda de ese día (la elegida
+// en el check-in; si aún no hay check-in, queda vacía y se muestra la tienda
+// asignada al empleado). NO se bloquean duplicados: dos fotos de la misma
+// tienda concurrida pueden ser legítimamente casi iguales. Las evidencias
+// aparecen agrupadas por fecha y empleado al FINAL del concentrado, en la
+// sección "Evidencia de afluencia".
+async function listAfluenciaRows(filter) {
+  const f = filter || {};
+  let sql = `SELECT ev.*, e.name AS employee_name, e.store AS assigned_store
+             FROM afluencia_evidencias ev JOIN employees e ON e.id = ev.employee_id WHERE 1=1`;
+  const params = [];
+  if (f.employeeId) { sql += ' AND ev.employee_id = ?'; params.push(f.employeeId); }
+  if (f.date) { sql += ' AND ev.date = ?'; params.push(f.date); }
+  if (f.start) { sql += ' AND ev.date >= ?'; params.push(f.start); }
+  if (f.end) { sql += ' AND ev.date <= ?'; params.push(f.end); }
+  sql += ' ORDER BY ev.date, e.name, ev.id';
+  return db.all(sql, params);
+}
+
+app.post('/api/employees/:id/afluencia', auth, async (req, res) => {
+  const empId = Number(req.params.id);
+  if (!canAccessEmployee(req, empId)) return sendErr(res, 403, 'Solo puedes subir tu propia evidencia de afluencia');
+  const { dataUrl, date } = req.body || {};
+  const info = sniffImage(dataUrl);
+  if (!info) return sendErr(res, 400, 'La foto de evidencia no es una imagen válida (JPG, PNG, GIF o WebP)');
+  const e = await db.get('SELECT * FROM employees WHERE id = ?', [empId]);
+  if (!e || e.status !== 'activo') return sendErr(res, 400, 'Empleado no activo');
+  const day = (typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date)) ? date : nowMX().date;
+  // Tienda del día: la del registro de asistencia de esa fecha, si ya existe.
+  const att = await db.get('SELECT store_chain, store_name FROM attendance WHERE employee_id = ? AND date = ?', [empId, day]);
+  const chain = att ? String(att.store_chain || '') : '';
+  const sname = att ? String(att.store_name || '') : '';
+  const created = isoNow();
+  const key = 'afluencia_' + empId + '_' + Date.now();
+  const hash = hashDataUrl(dataUrl);
+  const meta = captureMetaForUpload(dataUrl, req.body);
+  await db.run('INSERT INTO assets (key, data, kind, created_at, hash, meta) VALUES (?, ?, ?, ?, ?, ?)', [key, dataUrl, 'afluencia', created, hash, JSON.stringify(meta)]);
+  const r = await db.run('INSERT INTO afluencia_evidencias (employee_id, date, photo_key, store_chain, store_name, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id',
+    [empId, day, key, chain, sname, created]);
+  res.json({ ok: true, key, id: r.lastID, date: day, created_at: created, store_chain: chain, store_name: sname, assigned_store: e.store || '', sin_exif: meta.sin_exif });
+});
+
+app.get('/api/employees/:id/afluencia', auth, async (req, res) => {
+  const empId = Number(req.params.id);
+  if (!canAccessEmployee(req, empId)) return sendErr(res, 403, 'No tienes permiso para esto');
+  const { start, end, date } = req.query;
+  const rows = await listAfluenciaRows({ employeeId: empId, start, end, date });
+  const out = [];
+  for (const r of rows) {
+    const a = await db.get('SELECT data, meta FROM assets WHERE key = ?', [r.photo_key]);
+    out.push({
+      id: r.id, key: r.photo_key, date: r.date, created_at: r.created_at,
+      store_chain: r.store_chain, store_name: r.store_name, assigned_store: r.assigned_store,
+      dataUrl: a ? a.data : null, ...(a ? parseAssetMeta(a) : {}),
+    });
+  }
+  res.json({ evidencias: out });
+});
+
+app.delete('/api/employees/:id/afluencia/:key', auth, async (req, res) => {
+  const empId = Number(req.params.id);
+  if (!canAccessEmployee(req, empId)) return sendErr(res, 403, 'Solo puedes borrar tu propia evidencia de afluencia');
+  const key = String(req.params.key || '');
+  if (!key.startsWith('afluencia_' + empId + '_')) return sendErr(res, 404, 'Evidencia de afluencia no encontrada');
+  const row = await db.get('SELECT id FROM afluencia_evidencias WHERE employee_id = ? AND photo_key = ?', [empId, key]);
+  if (!row) return sendErr(res, 404, 'Evidencia de afluencia no encontrada');
+  await db.run('DELETE FROM afluencia_evidencias WHERE id = ?', [row.id]);
+  await db.run('DELETE FROM assets WHERE key = ?', [key]);
+  res.json({ ok: true });
+});
+
+// Consulta del administrador: evidencias por rango de fechas y/o empleado,
+// para la pestaña "Evidencia" del panel. Las fotos se sirven por
+// /api/uploads/:key, como el resto de las imágenes.
+app.get('/api/afluencia', auth, needAdmin, async (req, res) => {
+  const { start, end, employee_id } = req.query;
+  const rows = await listAfluenciaRows({ employeeId: employee_id ? Number(employee_id) : null, start, end });
+  const out = [];
+  for (const r of rows) {
+    const a = await db.get('SELECT meta FROM assets WHERE key = ?', [r.photo_key]);
+    out.push({
+      id: r.id, key: r.photo_key, employee_id: r.employee_id, employee_name: r.employee_name,
+      date: r.date, created_at: r.created_at,
+      store_chain: r.store_chain, store_name: r.store_name, assigned_store: r.assigned_store,
+      url: '/api/uploads/' + r.photo_key, ...(a ? parseAssetMeta(a) : {}),
+    });
+  }
+  res.json({ evidencias: out });
+});
+
+// ---------------------------------------------------------------- monitoreo de afluencia (Fase 1)
+// Conteos de afluencia por periodos cortos anclados a la HORA RELOJ (con la
+// duración configurada, default 5 min: 10:00–10:05, 11:00–11:05…), uno por
+// cada hora. Un periodo es EXIGIBLE solo si cae completo dentro de la
+// entrada/salida REALES del registro de asistencia y fuera de la hora de
+// comida que el propio promotor elige cada día (exactamente 1 hora).
+// Complementa —no sustituye— al apartado "Evidencia de afluencia" (fotos).
+// El empleado, fecha, cadena, sucursal y proyecto se toman del registro de
+// asistencia del día (el proyecto/cliente de la app es EcoFlow); no se
+// duplica ningún catálogo. La salida (checkout) NUNCA se condiciona a los
+// conteos: este módulo no toca los endpoints de asistencia.
+
+// Catálogo cerrado de motivos de omisión y su etiqueta en reportes.
+// 'sin_registro' no lo elige el promotor: lo pone el sistema cuando un
+// periodo exigible venció (con su tolerancia) sin ningún registro, para que
+// la omisión NUNCA se excluya en silencio ni cuente como cero.
+const MONITOREO_REASONS = {
+  atendiendo_cliente: { label: 'Atendiendo a un cliente', tag: 'falta' },
+  demostracion: { label: 'En demostración', tag: 'falta' },
+  cerrando_venta: { label: 'Cerrando una venta', tag: 'falta' },
+  comida: { label: 'Hora de comida', tag: 'descanso' },
+  incidencia_tienda: { label: 'Incidencia en tienda', tag: 'incidencia' },
+  problema_tecnico: { label: 'Problema técnico', tag: 'incidencia' },
+  otro: { label: 'Otro', tag: 'falta' },
+  sin_registro: { label: 'Sin registro (nadie lo capturó)', tag: 'falta' },
+};
+const MONITOREO_STATUS_LABELS = { completado: 'Completado', disponible: 'Disponible', pendiente: 'Pendiente', omitido: 'Omitido' };
+
+function hhmmToMin(s) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(s || ''));
+  if (!m) return null;
+  const v = Number(m[1]) * 60 + Number(m[2]);
+  return v >= 0 && v < 1440 ? v : null;
+}
+function minToHhmm(min) {
+  const v = ((Math.round(min) % 1440) + 1440) % 1440;
+  return String(Math.floor(v / 60)).padStart(2, '0') + ':' + String(v % 60).padStart(2, '0');
+}
+function nowMXFull() {
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Mexico_City', year: 'numeric', month: '2-digit',
+    day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+  });
+  const parts = Object.fromEntries(fmt.formatToParts(new Date()).map(p => [p.type, p.value]));
+  const hh = Number(parts.hour) % 24;
+  return {
+    date: `${parts.year}-${parts.month}-${parts.day}`,
+    time: `${String(hh).padStart(2, '0')}:${parts.minute}`,
+    minutes: hh * 60 + Number(parts.minute),
+    seconds: Number(parts.second) || 0,
+  };
+}
+
+// Configuración del módulo, editable por el admin sin programador (settings).
+async function getMonitoreoConfig() {
+  const d = parseInt(await getSetting('monitoreo_duration_min'), 10);
+  const t = parseInt(await getSetting('monitoreo_tolerance_min'), 10);
+  return {
+    duration_min: Number.isFinite(d) && d >= 1 && d <= 60 ? d : 5,
+    tolerance_min: Number.isFinite(t) && t >= 0 && t <= 240 ? t : 10,
+  };
+}
+function monitoreoEnabled(emp) {
+  return !emp || emp.monitoreo_enabled == null ? true : !!emp.monitoreo_enabled;
+}
+function semaforoDe(cumplimiento) {
+  if (cumplimiento == null) return { nivel: 'sin_datos', etiqueta: 'Sin datos' };
+  if (cumplimiento >= 95) return { nivel: 'excelente', etiqueta: 'Excelente' };
+  if (cumplimiento >= 85) return { nivel: 'aceptable', etiqueta: 'Aceptable' };
+  if (cumplimiento >= 70) return { nivel: 'seguimiento', etiqueta: 'Seguimiento' };
+  return { nivel: 'atencion', etiqueta: 'Atención inmediata' };
+}
+
+// Vista de un periodo: si hay registro guardado manda el registro (por eso
+// mover la comida después NUNCA borra una omisión o un conteo ya pasado);
+// si no hay registro, el estatus se deriva del reloj: Disponible (futuro o
+// en curso), Pendiente (terminó pero sigue dentro de la tolerancia) u
+// Omitido sin registro (venció la tolerancia: se etiqueta, no se esconde).
+function monitoreoPeriodView(row, pStart, pEnd, cfg, nowMin, factor) {
+  const pStartMin = hhmmToMin(pStart), pEndMin = hhmmToMin(pEnd);
+  if (row) {
+    const status = row.status === 'omitido' ? 'omitido' : 'completado';
+    const reason = status === 'omitido' ? (row.omit_reason || 'sin_registro') : '';
+    return {
+      period_start: pStart, period_end: pEnd, status,
+      conteo_id: row.id,
+      count: status === 'completado' ? row.count : null,
+      omit_reason: reason,
+      omit_reason_label: status === 'omitido' ? (MONITOREO_REASONS[reason] || {}).label || reason : '',
+      omit_note: status === 'omitido' ? (row.omit_note || '') : '',
+      omit_tag: status === 'omitido' ? (row.omit_tag || (MONITOREO_REASONS[reason] || {}).tag || 'falta') : '',
+      estimada_hora: status === 'completado' && row.count != null ? Math.round(row.count * factor) : null,
+      source: row.source || 'online',
+    };
+  }
+  let status;
+  if (nowMin < pEndMin) status = 'disponible';            // futuro o en curso
+  else if (nowMin < pEndMin + cfg.tolerance_min) status = 'pendiente';
+  else status = 'omitido';                                 // venció sin registro
+  return {
+    period_start: pStart, period_end: pEnd, status,
+    conteo_id: null, count: null,
+    omit_reason: status === 'omitido' ? 'sin_registro' : '',
+    omit_reason_label: status === 'omitido' ? MONITOREO_REASONS.sin_registro.label : '',
+    omit_note: '',
+    omit_tag: status === 'omitido' ? MONITOREO_REASONS.sin_registro.tag : '',
+    estimada_hora: null, source: null,
+  };
+}
+
+// Arma el día completo de monitoreo de un empleado: asistencia, comida,
+// periodos exigibles y el estatus de cada uno. nowMin es el "ahora" de
+// referencia para derivar estatus: hoy = hora actual MX; días pasados = fin
+// del día (todo vencido); días futuros = antes de todo (todo disponible).
+async function monitoreoDay(empId, date, cfg) {
+  const att = await db.get('SELECT * FROM attendance WHERE employee_id = ? AND date = ?', [empId, date]);
+  const mealRow = await db.get('SELECT * FROM monitoreo_comidas WHERE employee_id = ? AND date = ?', [empId, date]);
+  const conteos = await db.all('SELECT * FROM monitoreo_conteos WHERE employee_id = ? AND date = ? ORDER BY period_start', [empId, date]);
+  const byStart = new Map(conteos.map(c => [c.period_start, c]));
+  const now = nowMXFull();
+  const nowMin = date === now.date ? now.minutes : (date < now.date ? 1440 : -1);
+  const factor = 60 / cfg.duration_min;
+  const out = {
+    attendance: att || null,
+    meal: mealRow ? { meal_start: mealRow.meal_start, meal_end: mealRow.meal_end } : null,
+    periods: [], sin_salida: false,
+  };
+  if (!att || att.kind !== 'trabajo' || !att.checkin_time) return out;
+  const inMin = hhmmToMin(att.checkin_time);
+  let outMin = att.checkout_time ? hhmmToMin(att.checkout_time) : null;
+  if (outMin == null) {
+    // Sin salida registrada y el turno sigue abierto (hoy): el promotor está
+    // en tienda, así que los periodos se generan hasta el fin del día — el
+    // periodo EN CURSO debe existir para poder contarlo, y los próximos se
+    // muestran como Disponibles; al registrar la salida real, los periodos
+    // se recalculan contra esa salida. En un día PASADO sin salida no se
+    // puede saber hasta qué hora trabajó: no se fabrican periodos exigibles
+    // y el día se marca 'sin_salida' para que administración lo vea.
+    if (date === now.date) outMin = 1439;
+    else { out.sin_salida = true; return out; }
+  }
+  if (inMin == null || outMin == null || outMin <= inMin) return out;
+  const mealStart = out.meal ? hhmmToMin(out.meal.meal_start) : null;
+  const mealEnd = out.meal ? hhmmToMin(out.meal.meal_end) : null;
+  const seen = new Set();
+  for (let h = Math.floor(inMin / 60) * 60; h + cfg.duration_min <= outMin; h += 60) {
+    const pStart = h, pEnd = h + cfg.duration_min;
+    if (pStart < inMin || pEnd > outMin) continue; // debe caer completo en el turno real
+    if (mealStart != null && mealEnd != null && pStart < mealEnd && pEnd > mealStart) continue; // hora de comida
+    const key = minToHhmm(pStart);
+    seen.add(key);
+    out.periods.push(monitoreoPeriodView(byStart.get(key) || null, key, minToHhmm(pEnd), cfg, nowMin, factor));
+  }
+  // Registros guardados en periodos que hoy ya no serían exigibles (p.ej. la
+  // comida se movió después de registrarlos): se quedan visibles tal cual.
+  // La selección de comida NO es retroactiva.
+  for (const c of conteos) {
+    if (!seen.has(c.period_start)) out.periods.push(monitoreoPeriodView(c, c.period_start, c.period_end, cfg, nowMin, factor));
+  }
+  out.periods.sort((a, b) => (a.period_start < b.period_start ? -1 : a.period_start > b.period_start ? 1 : 0));
+  return out;
+}
+
+function monitoreoResumen(periods, date) {
+  const now = nowMXFull();
+  const nowMin = date === now.date ? now.minutes : (date < now.date ? 1440 : -1);
+  const completados = periods.filter(p => p.status === 'completado').length;
+  const omitidos = periods.filter(p => p.status === 'omitido').length;
+  const pendientes = periods.filter(p => p.status === 'pendiente').length;
+  const incidencias = periods.filter(p => p.status === 'omitido' && p.omit_tag === 'incidencia').length;
+  // Cumplimiento: completados ÷ exigibles ya terminados (period_end <= ahora;
+  // en días pasados, todos). Un periodo futuro o en curso aún no se puede
+  // cumplir ni incumplir, así que no entra al denominador.
+  const terminados = periods.filter(p => hhmmToMin(p.period_end) <= nowMin).length;
+  const cumplimiento = terminados > 0 ? Math.round((completados / terminados) * 10000) / 100 : null;
+  return {
+    exigibles: periods.length, terminados, completados, omitidos, pendientes, incidencias,
+    cumplimiento, semaforo: semaforoDe(cumplimiento),
+    estimada_diaria: periods.reduce((s, p) => s + (p.estimada_hora || 0), 0),
+  };
+}
+
+// Avisos en plataforma (base de recordatorios): periodo próximo (≤5 min),
+// periodo en curso y periodos pendientes por capturar u omitir con motivo.
+function monitoreoAvisos(periods, date) {
+  const now = nowMXFull();
+  if (date !== now.date) return [];
+  const out = [];
+  for (const p of periods) {
+    const ps = hhmmToMin(p.period_start), pe = hhmmToMin(p.period_end);
+    if (p.status === 'pendiente') {
+      out.push({ tipo: 'pendiente', period_start: p.period_start, mensaje: `El conteo de las ${p.period_start} quedó pendiente: si no pudiste contarlo, regístralo como omisión con su motivo.` });
+    } else if (p.status === 'disponible' && now.minutes >= ps && now.minutes < pe) {
+      out.push({ tipo: 'en_curso', period_start: p.period_start, mensaje: `Tu conteo de las ${p.period_start} está en curso.` });
+    } else if (p.status === 'disponible' && ps - now.minutes > 0 && ps - now.minutes <= 5) {
+      out.push({ tipo: 'proximo', period_start: p.period_start, mensaje: `En ${ps - now.minutes} min empieza tu conteo de las ${p.period_start}.` });
+    }
+  }
+  return out;
+}
+
+async function monitoreoDayFull(empId, date, cfg) {
+  const day = await monitoreoDay(empId, date, cfg);
+  return { ...day, resumen: monitoreoResumen(day.periods, date), avisos: monitoreoAvisos(day.periods, date) };
+}
+
+// Estado del día para el contador del promotor (o para el admin consultando
+// a un empleado). Incluye la hora del servidor para que el temporizador del
+// teléfono se guíe por el reloj de Central y no por el del dispositivo.
+app.get('/api/employees/:id/monitoreo/hoy', auth, async (req, res) => {
+  const empId = Number(req.params.id);
+  if (!canAccessEmployee(req, empId)) return sendErr(res, 403, 'No tienes permiso para esto');
+  const emp = await db.get('SELECT * FROM employees WHERE id = ?', [empId]);
+  if (!emp) return sendErr(res, 404, 'Empleado no encontrado');
+  const cfg = await getMonitoreoConfig();
+  const now = nowMXFull();
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(req.query.date || '') ? req.query.date : now.date;
+  const day = await monitoreoDayFull(empId, date, cfg);
+  res.json({
+    ok: true, enabled: monitoreoEnabled(emp), config: cfg,
+    server_now: { date: now.date, time: now.time, seconds: now.seconds },
+    date, project: 'EcoFlow',
+    employee: { id: emp.id, name: emp.name },
+    attendance: day.attendance ? {
+      checkin_time: day.attendance.checkin_time, checkout_time: day.attendance.checkout_time,
+      store_chain: day.attendance.store_chain, store_name: day.attendance.store_name, kind: day.attendance.kind,
+    } : null,
+    sin_salida: day.sin_salida, meal: day.meal,
+    periods: day.periods, avisos: day.avisos, resumen: day.resumen,
+    reasons: Object.entries(MONITOREO_REASONS).filter(([k]) => k !== 'sin_registro').map(([key, v]) => ({ key, label: v.label })),
+  });
+});
+
+// Selección/cambio de la hora de comida del día (exactamente 1 hora). Cada
+// selección o cambio queda en monitoreo_comida_log con quién lo hizo. NO es
+// retroactiva: los conteos/omisiones ya guardados no se tocan, y el empleado
+// no puede fijar la comida de un día pasado (el admin sí, para correcciones
+// operativas, y también queda en el log).
+app.post('/api/employees/:id/monitoreo/comida', auth, async (req, res) => {
+  const empId = Number(req.params.id);
+  if (!canAccessEmployee(req, empId)) return sendErr(res, 403, 'No tienes permiso para esto');
+  const emp = await db.get('SELECT * FROM employees WHERE id = ?', [empId]);
+  if (!emp) return sendErr(res, 404, 'Empleado no encontrado');
+  if (!monitoreoEnabled(emp)) return sendErr(res, 400, 'El monitoreo de afluencia está desactivado para este empleado');
+  const { date, meal_start } = req.body || {};
+  const now = nowMXFull();
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(date || '') ? date : now.date;
+  if (req.session.role !== 'admin' && day < now.date) return sendErr(res, 400, 'La hora de comida se elige el mismo día: no se puede fijar ni cambiar la de un día pasado.');
+  const ms = hhmmToMin(meal_start);
+  if (ms == null) return sendErr(res, 400, 'Hora de comida inválida (usa HH:MM)');
+  if (ms + 60 > 1440) return sendErr(res, 400, 'La comida dura exactamente 1 hora y debe caber en el mismo día');
+  const start = minToHhmm(ms), end = minToHhmm(ms + 60);
+  const prev = await db.get('SELECT * FROM monitoreo_comidas WHERE employee_id = ? AND date = ?', [empId, day]);
+  const ts = isoNow();
+  if (prev) {
+    await db.run('UPDATE monitoreo_comidas SET meal_start = ?, meal_end = ?, updated_at = ? WHERE id = ?', [start, end, ts, prev.id]);
+  } else {
+    await db.run('INSERT INTO monitoreo_comidas (employee_id, date, meal_start, meal_end, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)', [empId, day, start, end, ts, ts]);
+  }
+  await db.run('INSERT INTO monitoreo_comida_log (employee_id, date, old_start, new_start, changed_by, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    [empId, day, prev ? prev.meal_start : null, start, req.session.role === 'admin' ? 'admin' : 'empleado', ts]);
+  res.json({ ok: true, meal: { meal_start: start, meal_end: end }, changed: !!prev });
+});
+
+// Guardado de un conteo terminado. IDEMPOTENTE por (empleado, fecha,
+// periodo): si el registro ya existe —por un reintento, una sincronización
+// offline repetida o un doble envío— se devuelve el guardado SIN duplicar y
+// SIN sobrescribir (el promotor no edita después de guardar; solo el admin
+// corrige, con auditoría). El primer registro es el que queda.
+app.post('/api/employees/:id/monitoreo/conteos', auth, async (req, res) => {
+  const empId = Number(req.params.id);
+  if (!canAccessEmployee(req, empId)) return sendErr(res, 403, 'No tienes permiso para esto');
+  const emp = await db.get('SELECT * FROM employees WHERE id = ?', [empId]);
+  if (!emp) return sendErr(res, 404, 'Empleado no encontrado');
+  if (!monitoreoEnabled(emp)) return sendErr(res, 400, 'El monitoreo de afluencia está desactivado para este empleado');
+  const { date, period_start, count, client_key, offline } = req.body || {};
+  const cfg = await getMonitoreoConfig();
+  const now = nowMXFull();
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(date || '') ? date : now.date;
+  const psMin = hhmmToMin(period_start);
+  if (psMin == null || psMin % 60 !== 0) return sendErr(res, 400, 'Periodo inválido: los conteos empiezan en la hora en punto (ej. 10:00)');
+  const pStart = minToHhmm(psMin);
+  const n = Number(count);
+  if (!Number.isInteger(n) || n < 0 || n > 100000) return sendErr(res, 400, 'El conteo debe ser un número entero de 0 en adelante');
+  const existing = await db.get('SELECT * FROM monitoreo_conteos WHERE employee_id = ? AND date = ? AND period_start = ?', [empId, day, pStart]);
+  if (existing) {
+    const dayState = await monitoreoDay(empId, day, cfg);
+    const view = dayState.periods.find(p => p.period_start === pStart)
+      || monitoreoPeriodView(existing, existing.period_start, existing.period_end, cfg, 1440, 60 / cfg.duration_min);
+    return res.json({ ok: true, duplicated: true, conteo: view });
+  }
+  if (day === now.date && psMin > now.minutes) return sendErr(res, 400, 'Ese periodo aún no empieza');
+  const dayState = await monitoreoDay(empId, day, cfg);
+  const per = dayState.periods.find(p => p.period_start === pStart);
+  if (!per) return sendErr(res, 400, 'Ese periodo no es exigible en este día (queda fuera de tu entrada/salida o dentro de tu hora de comida)');
+  const att = dayState.attendance;
+  const ts = isoNow();
+  const r = await db.run(
+    'INSERT INTO monitoreo_conteos (employee_id, date, period_start, period_end, status, count, omit_reason, omit_note, omit_tag, store_chain, store_name, client_key, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id',
+    [empId, day, pStart, per.period_end, 'completado', n, '', '', '', att ? String(att.store_chain || '') : '', att ? String(att.store_name || '') : '', String(client_key || ''), offline ? 'offline-sync' : 'online', ts, ts]);
+  const row = await db.get('SELECT * FROM monitoreo_conteos WHERE id = ?', [r.lastID]);
+  res.json({ ok: true, duplicated: false, conteo: monitoreoPeriodView(row, row.period_start, row.period_end, cfg, 1440, 60 / cfg.duration_min) });
+});
+
+// Registro de una omisión con su motivo (catálogo cerrado; "otro" exige
+// texto). Misma idempotencia que los conteos: el primer registro queda y
+// los reenvíos devuelven el guardado sin duplicar.
+app.post('/api/employees/:id/monitoreo/omisiones', auth, async (req, res) => {
+  const empId = Number(req.params.id);
+  if (!canAccessEmployee(req, empId)) return sendErr(res, 403, 'No tienes permiso para esto');
+  const emp = await db.get('SELECT * FROM employees WHERE id = ?', [empId]);
+  if (!emp) return sendErr(res, 404, 'Empleado no encontrado');
+  if (!monitoreoEnabled(emp)) return sendErr(res, 400, 'El monitoreo de afluencia está desactivado para este empleado');
+  const { date, period_start, reason, note, client_key, offline } = req.body || {};
+  const cfg = await getMonitoreoConfig();
+  const now = nowMXFull();
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(date || '') ? date : now.date;
+  const psMin = hhmmToMin(period_start);
+  if (psMin == null || psMin % 60 !== 0) return sendErr(res, 400, 'Periodo inválido: los conteos empiezan en la hora en punto (ej. 10:00)');
+  const pStart = minToHhmm(psMin);
+  const reasonKey = String(reason || '');
+  if (!MONITOREO_REASONS[reasonKey] || reasonKey === 'sin_registro') return sendErr(res, 400, 'Elige el motivo de la omisión');
+  const noteTxt = String(note || '').trim().slice(0, 300);
+  if (reasonKey === 'otro' && !noteTxt) return sendErr(res, 400, 'Escribe el motivo de la omisión (elegiste "Otro")');
+  const existing = await db.get('SELECT * FROM monitoreo_conteos WHERE employee_id = ? AND date = ? AND period_start = ?', [empId, day, pStart]);
+  if (existing) {
+    const dayState = await monitoreoDay(empId, day, cfg);
+    const view = dayState.periods.find(p => p.period_start === pStart)
+      || monitoreoPeriodView(existing, existing.period_start, existing.period_end, cfg, 1440, 60 / cfg.duration_min);
+    return res.json({ ok: true, duplicated: true, conteo: view });
+  }
+  const dayState = await monitoreoDay(empId, day, cfg);
+  const per = dayState.periods.find(p => p.period_start === pStart);
+  if (!per) return sendErr(res, 400, 'Ese periodo no es exigible en este día (queda fuera de tu entrada/salida o dentro de tu hora de comida)');
+  if (day === now.date && hhmmToMin(per.period_end) > now.minutes + 1) return sendErr(res, 400, 'Ese periodo aún no termina: primero haz el conteo o espera a que termine');
+  const att = dayState.attendance;
+  const ts = isoNow();
+  const r = await db.run(
+    'INSERT INTO monitoreo_conteos (employee_id, date, period_start, period_end, status, count, omit_reason, omit_note, omit_tag, store_chain, store_name, client_key, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id',
+    [empId, day, pStart, per.period_end, 'omitido', null, reasonKey, noteTxt, MONITOREO_REASONS[reasonKey].tag, att ? String(att.store_chain || '') : '', att ? String(att.store_name || '') : '', String(client_key || ''), offline ? 'offline-sync' : 'online', ts, ts]);
+  const row = await db.get('SELECT * FROM monitoreo_conteos WHERE id = ?', [r.lastID]);
+  res.json({ ok: true, duplicated: false, conteo: monitoreoPeriodView(row, row.period_start, row.period_end, cfg, 1440, 60 / cfg.duration_min) });
+});
+
+// Arma el análisis admin (panel y exportación comparten el cálculo).
+async function buildMonitoreoAnalisis(q) {
+  const cfg = await getMonitoreoConfig();
+  let sql = `SELECT a.*, e.name AS employee_name FROM attendance a JOIN employees e ON e.id = a.employee_id
+             WHERE a.kind = 'trabajo' AND a.checkin_time IS NOT NULL AND a.date >= ? AND a.date <= ?`;
+  const params = [q.start, q.end];
+  if (q.employee_id) { sql += ' AND a.employee_id = ?'; params.push(Number(q.employee_id)); }
+  if (q.store_chain) { sql += ' AND a.store_chain = ?'; params.push(String(q.store_chain)); }
+  if (q.store_name) { sql += ' AND a.store_name LIKE ?'; params.push('%' + String(q.store_name) + '%'); }
+  sql += ' ORDER BY a.date, e.name';
+  const atts = await db.all(sql, params);
+  const days = [];
+  for (const a of atts) {
+    const day = await monitoreoDayFull(a.employee_id, a.date, cfg);
+    days.push({
+      employee_id: a.employee_id, employee_name: a.employee_name, date: a.date,
+      store_chain: a.store_chain || '', store_name: a.store_name || '',
+      checkin_time: a.checkin_time, checkout_time: a.checkout_time,
+      meal: day.meal, sin_salida: day.sin_salida,
+      periods: day.periods, resumen: day.resumen,
+    });
+  }
+  const totals = { exigibles: 0, terminados: 0, completados: 0, omitidos: 0, pendientes: 0, incidencias: 0, estimada_diaria: 0 };
+  for (const d of days) for (const k of Object.keys(totals)) totals[k] += d.resumen[k] || 0;
+  totals.cumplimiento = totals.terminados > 0 ? Math.round((totals.completados / totals.terminados) * 10000) / 100 : null;
+  totals.semaforo = semaforoDe(totals.cumplimiento);
+  return { cfg, days, totals };
+}
+
+app.get('/api/monitoreo/analisis', auth, needAdmin, async (req, res) => {
+  const { start, end } = req.query;
+  if (!start || !end) return sendErr(res, 400, 'Faltan las fechas del análisis');
+  const r = await buildMonitoreoAnalisis(req.query);
+  res.json({ ok: true, config: r.cfg, project: 'EcoFlow', days: r.days, totals: r.totals });
+});
+
+// Corrección del admin sobre un registro guardado (el promotor no puede
+// editar). Cada campo cambiado queda auditado en monitoreo_correcciones con
+// quién, cuándo, valor anterior y valor nuevo.
+app.put('/api/monitoreo/conteos/:id', auth, needAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  const row = await db.get('SELECT * FROM monitoreo_conteos WHERE id = ?', [id]);
+  if (!row) return sendErr(res, 404, 'Registro de monitoreo no encontrado');
+  const { count, status, omit_reason, omit_note } = req.body || {};
+  const newStatus = status === undefined ? row.status : String(status);
+  if (!['completado', 'omitido'].includes(newStatus)) return sendErr(res, 400, 'Estatus inválido');
+  let newCount = row.count, newReason = row.omit_reason || '', newNote = row.omit_note || '', newTag = row.omit_tag || '';
+  if (newStatus === 'completado') {
+    const n = count === undefined ? row.count : Number(count);
+    if (!Number.isInteger(n) || n < 0 || n > 100000) return sendErr(res, 400, 'Para marcar completado se necesita un conteo entero de 0 en adelante');
+    newCount = n; newReason = ''; newNote = ''; newTag = '';
+  } else {
+    const rk = omit_reason === undefined ? (row.omit_reason || '') : String(omit_reason);
+    if (!MONITOREO_REASONS[rk]) return sendErr(res, 400, 'Elige el motivo de la omisión');
+    newNote = omit_note === undefined ? (row.omit_note || '') : String(omit_note || '').trim().slice(0, 300);
+    if (rk === 'otro' && !newNote) return sendErr(res, 400, 'El motivo "Otro" necesita el texto de la omisión');
+    newCount = null; newReason = rk; newTag = MONITOREO_REASONS[rk].tag;
+  }
+  const changes = [];
+  const track = (field, oldV, newV) => { if (String(oldV ?? '') !== String(newV ?? '')) changes.push({ field, old_value: oldV == null ? null : String(oldV), new_value: newV == null ? null : String(newV) }); };
+  track('status', row.status, newStatus);
+  track('count', row.count, newCount);
+  track('omit_reason', row.omit_reason || '', newReason);
+  track('omit_note', row.omit_note || '', newNote);
+  if (!changes.length) return res.json({ ok: true, changed: false, conteo: row });
+  const ts = isoNow();
+  await db.run('UPDATE monitoreo_conteos SET status = ?, count = ?, omit_reason = ?, omit_note = ?, omit_tag = ?, updated_at = ? WHERE id = ?',
+    [newStatus, newCount, newReason, newNote, newTag, ts, id]);
+  for (const c of changes) {
+    await db.run('INSERT INTO monitoreo_correcciones (conteo_id, employee_id, date, period_start, field, old_value, new_value, changed_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [id, row.employee_id, row.date, row.period_start, c.field, c.old_value, c.new_value, 'admin', ts]);
+  }
+  res.json({ ok: true, changed: true, conteo: await db.get('SELECT * FROM monitoreo_conteos WHERE id = ?', [id]) });
+});
+
+app.get('/api/monitoreo/correcciones', auth, needAdmin, async (req, res) => {
+  const { employee_id, date, conteo_id } = req.query;
+  let sql = `SELECT c.*, e.name AS employee_name FROM monitoreo_correcciones c JOIN employees e ON e.id = c.employee_id WHERE 1=1`;
+  const params = [];
+  if (employee_id) { sql += ' AND c.employee_id = ?'; params.push(Number(employee_id)); }
+  if (date) { sql += ' AND c.date = ?'; params.push(date); }
+  if (conteo_id) { sql += ' AND c.conteo_id = ?'; params.push(Number(conteo_id)); }
+  sql += ' ORDER BY c.created_at DESC, c.id DESC';
+  res.json({ correcciones: await db.all(sql, params) });
+});
+
+// Configuración del módulo (admin, sin programador): duración del conteo,
+// tolerancia, y encendido/apagado por empleado.
+app.get('/api/monitoreo/config', auth, needAdmin, async (req, res) => {
+  res.json({ ok: true, config: await getMonitoreoConfig() });
+});
+app.put('/api/monitoreo/config', auth, needAdmin, async (req, res) => {
+  const { duration_min, tolerance_min } = req.body || {};
+  const d = Number(duration_min), t = Number(tolerance_min);
+  if (!Number.isInteger(d) || d < 1 || d > 60) return sendErr(res, 400, 'La duración del conteo debe ser un entero entre 1 y 60 minutos');
+  if (!Number.isInteger(t) || t < 0 || t > 240) return sendErr(res, 400, 'La tolerancia debe ser un entero entre 0 y 240 minutos');
+  await setSetting('monitoreo_duration_min', String(d));
+  await setSetting('monitoreo_tolerance_min', String(t));
+  res.json({ ok: true, config: await getMonitoreoConfig() });
+});
+app.post('/api/employees/:id/monitoreo/activo', auth, needAdmin, async (req, res) => {
+  const empId = Number(req.params.id);
+  const emp = await db.get('SELECT * FROM employees WHERE id = ?', [empId]);
+  if (!emp) return sendErr(res, 404, 'Empleado no encontrado');
+  const enabled = !!(req.body || {}).enabled;
+  await db.run('UPDATE employees SET monitoreo_enabled = ? WHERE id = ?', [enabled ? 1 : 0, empId]);
+  res.json({ ok: true, monitoreo_enabled: enabled });
+});
+
+// Exportación a CSV (se abre en Excel): detalle por periodo o concentrado
+// por sucursal. Las omisiones salen con su motivo y etiqueta; nunca se
+// rellenan con cero ni se excluyen.
+function csvCell(v) {
+  const s = v == null ? '' : String(v);
+  return /[",\n;]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+app.get('/api/monitoreo/export.csv', auth, needAdmin, async (req, res) => {
+  const { start, end } = req.query;
+  if (!start || !end) return sendErr(res, 400, 'Faltan las fechas de la exportación');
+  const tipo = req.query.tipo === 'concentrado' ? 'concentrado' : 'detalle';
+  const r = await buildMonitoreoAnalisis(req.query);
+  const corregidos = new Set((await db.all('SELECT DISTINCT conteo_id FROM monitoreo_correcciones')).map(x => x.conteo_id));
+  const lines = [];
+  if (tipo === 'detalle') {
+    lines.push(['Fecha', 'Promotor', 'Cadena', 'Sucursal', 'Proyecto', 'Entrada', 'Salida', 'Comida', 'Periodo', 'Estatus', 'Conteo', 'Afluencia estimada por hora', 'Motivo de omisión', 'Detalle de omisión', 'Etiqueta', 'Corregido por admin', 'Origen'].map(csvCell).join(','));
+    for (const d of r.days) {
+      for (const p of d.periods) {
+        lines.push([d.date, d.employee_name, d.store_chain, d.store_name, 'EcoFlow', d.checkin_time || '', d.checkout_time || '',
+          d.meal ? d.meal.meal_start + '–' + d.meal.meal_end : '', p.period_start + '–' + p.period_end,
+          MONITOREO_STATUS_LABELS[p.status] || p.status,
+          p.status === 'completado' ? p.count : '', p.estimada_hora == null ? '' : p.estimada_hora,
+          p.omit_reason_label || '', p.omit_note || '', p.omit_tag || '',
+          p.conteo_id && corregidos.has(p.conteo_id) ? 'Sí' : 'No', p.source || ''].map(csvCell).join(','));
+      }
+    }
+  } else {
+    lines.push(['Fecha', 'Cadena', 'Sucursal', 'Proyecto', 'Promotores', 'Periodos exigibles', 'Completados', 'Omitidos', 'Incidencias', 'Cumplimiento %', 'Semáforo', 'Afluencia estimada del día'].map(csvCell).join(','));
+    const groups = new Map();
+    for (const d of r.days) {
+      const k = [d.date, d.store_chain, d.store_name].join('|');
+      if (!groups.has(k)) groups.set(k, { date: d.date, chain: d.store_chain, store: d.store_name, emps: new Set(), exigibles: 0, terminados: 0, completados: 0, omitidos: 0, incidencias: 0, estimada: 0 });
+      const g = groups.get(k);
+      g.emps.add(d.employee_id);
+      g.exigibles += d.resumen.exigibles; g.terminados += d.resumen.terminados;
+      g.completados += d.resumen.completados; g.omitidos += d.resumen.omitidos;
+      g.incidencias += d.resumen.incidencias; g.estimada += d.resumen.estimada_diaria;
+    }
+    for (const g of groups.values()) {
+      const cump = g.terminados > 0 ? Math.round((g.completados / g.terminados) * 10000) / 100 : null;
+      lines.push([g.date, g.chain, g.store, 'EcoFlow', g.emps.size, g.exigibles, g.completados, g.omitidos, g.incidencias,
+        cump == null ? '' : cump, semaforoDe(cump).etiqueta, g.estimada].map(csvCell).join(','));
+    }
+  }
+  res.set('Content-Type', 'text/csv; charset=utf-8');
+  res.set('Content-Disposition', `attachment; filename="monitoreo-afluencia-${tipo}-${start}-${end}.csv"`);
+  res.send('﻿' + lines.join('\r\n'));
+});
+
 // ---------------------------------------------------------------- concentrado PowerPoint
 app.get('/api/concentrado', auth, needAdmin, async (req, res) => {
   const { start, end, label } = req.query;
@@ -981,6 +1643,43 @@ app.get('/api/concentrado', auth, needAdmin, async (req, res) => {
     }
   }
 
+  // Evidencia de afluencia: la ÚLTIMA sección del reporte, después de todos
+  // los promotores. Son las fotos que subió cada promotor como evidencia de
+  // la afluencia de gente en su tienda, agrupadas por fecha y por
+  // empleado/tienda, 4 por hoja en cuadrícula 2x2 (mismo acomodo que los
+  // comprobantes de gastos), con su hoja de portada de sección.
+  const afluencia = await listAfluenciaRows({ start, end });
+  if (afluencia.length) {
+    const groups = [];
+    const gmap = new Map();
+    for (const r of afluencia) {
+      const gk = r.date + '|' + r.employee_id;
+      if (!gmap.has(gk)) {
+        const g = { date: r.date, name: r.employee_name, store_chain: r.store_chain, store_name: r.store_name, assigned_store: r.assigned_store, photos: [] };
+        gmap.set(gk, g);
+        groups.push(g);
+      }
+      gmap.get(gk).photos.push(r);
+    }
+    const section = pptx.addSlide();
+    section.background = { color: '111111' };
+    section.addText('Evidencia de afluencia', { x: 0.6, y: 2.9, w: 12.1, h: 1, fontSize: 40, bold: true, color: 'FFFFFF' });
+    section.addText('Fotos de la afluencia de gente en tienda, subidas por los promotores durante el periodo.', { x: 0.6, y: 4.0, w: 12.1, h: 0.6, fontSize: 18, color: 'DDDDDD' });
+    for (const g of groups) {
+      const tienda = storeLine({ store_chain: g.store_chain, store_name: g.store_name }, g.assigned_store);
+      for (let i = 0; i < g.photos.length; i += 4) {
+        const s = pptx.addSlide();
+        s.addText(`Evidencia de afluencia – ${fmtDate(g.date)} – ${g.name}`, { x: 0.6, y: 0.3, w: 12.1, h: 0.6, fontSize: 24, bold: true });
+        s.addText(tienda, { x: 0.6, y: 0.95, w: 12.1, h: 0.5, fontSize: 18, color: '444444' });
+        const cells = [[0.6, 1.6], [6.93, 1.6], [0.6, 4.45], [6.93, 4.45]];
+        for (let j = 0; j < 4 && i + j < g.photos.length; j++) {
+          const data = await imgData(g.photos[i + j].photo_key);
+          if (data) addPhoto(s, data, cells[j][0], cells[j][1], 5.8, 2.7);
+        }
+      }
+    }
+  }
+
   const buf = await pptx.write({ outputType: 'nodebuffer' });
   const fname = `Attendance-JM-CREW-${String(label).replace(/[^A-Za-z0-9]+/g, '-')}.pptx`;
   res.set('Content-Type', 'application/vnd.openxmlformats-officedocument.presentationml.presentation');
@@ -996,10 +1695,15 @@ app.get('/api/backup', auth, needAdmin, async (req, res) => {
   const credentials = await db.all('SELECT * FROM credentials ORDER BY employee_id');
   const inventory_products = await db.all('SELECT * FROM inventory_products ORDER BY id');
   const inventory_movements = await db.all('SELECT * FROM inventory_movements ORDER BY id');
-  const assets = await db.all("SELECT key, data, kind FROM assets WHERE kind IN ('cuadro', 'comprobante', 'comprobacion', 'gasto')");
+  const afluencia_evidencias = await db.all('SELECT * FROM afluencia_evidencias ORDER BY id');
+  const monitoreo_conteos = await db.all('SELECT * FROM monitoreo_conteos ORDER BY id');
+  const monitoreo_comidas = await db.all('SELECT * FROM monitoreo_comidas ORDER BY id');
+  const monitoreo_comida_log = await db.all('SELECT * FROM monitoreo_comida_log ORDER BY id');
+  const monitoreo_correcciones = await db.all('SELECT * FROM monitoreo_correcciones ORDER BY id');
+  const assets = await db.all("SELECT key, data, kind FROM assets WHERE kind IN ('cuadro', 'comprobante', 'comprobacion', 'gasto', 'afluencia')");
   res.set('Content-Type', 'application/json');
   res.set('Content-Disposition', 'attachment; filename="jm-crew-central-backup-v1.json"');
-  res.json({ format: 'jm-crew-central-backup-v1', exported_at: isoNow(), employees, attendance, incidences, credentials, inventory_products, inventory_movements, assets });
+  res.json({ format: 'jm-crew-central-backup-v1', exported_at: isoNow(), employees, attendance, incidences, credentials, inventory_products, inventory_movements, afluencia_evidencias, monitoreo_conteos, monitoreo_comidas, monitoreo_comida_log, monitoreo_correcciones, assets });
 });
 
 // ---------------------------------------------------------------- SPA fallback + start
