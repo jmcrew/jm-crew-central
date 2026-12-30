@@ -396,6 +396,8 @@ $('#adminTabs').addEventListener('click', e=>{
   if(b.dataset.tab==='asistencia') loadAttendance();
   if(b.dataset.tab==='incidencias') loadAdminIncidences();
   if(b.dataset.tab==='concentrado') loadCuadroPreview();
+  if(b.dataset.tab==='evidencia') loadAfluenciaAdmin();
+  if(b.dataset.tab==='monitoreo') loadMonitoreoAdmin();
 });
 
 /* ---------- ADMIN: empleados ---------- */
@@ -407,6 +409,13 @@ async function loadEmployees(){
     const sel=$('#attEmp'); const cur=sel.value;
     sel.innerHTML='<option value="">Todos los empleados</option>'+employees.map(e=>'<option value="'+e.id+'">'+esc(e.name)+' — '+esc(e.store||'')+'</option>').join('');
     sel.value=cur;
+    const selA=$('#aflEmp'); const curA=selA.value;
+    selA.innerHTML='<option value="">Todos los empleados</option>'+employees.map(e=>'<option value="'+e.id+'">'+esc(e.name)+' — '+esc(e.store||'')+'</option>').join('');
+    selA.value=curA;
+    const selM=$('#monEmp'); const curM=selM.value;
+    selM.innerHTML='<option value="">Todos los promotores</option>'+employees.map(e=>'<option value="'+e.id+'">'+esc(e.name)+' — '+esc(e.store||'')+'</option>').join('');
+    selM.value=curM;
+    renderMonToggles();
   }catch(e){ showErr(e.message); }
 }
 function renderEmployees(){
@@ -538,6 +547,8 @@ function setDefaultRanges(){
   $('#attStart').value=todayStr(q.start); $('#attEnd').value=todayStr(q.end);
   $('#concStart').value=todayStr(q.start); $('#concEnd').value=todayStr(q.end);
   $('#concLabel').value=q.label;
+  $('#aflStart').value=todayStr(q.start); $('#aflEnd').value=todayStr(q.end);
+  $('#monStart').value=todayStr(q.start); $('#monEnd').value=todayStr(q.end);
 }
 async function loadAttendance(){
   const start=$('#attStart').value, end=$('#attEnd').value, emp=$('#attEmp').value;
@@ -638,6 +649,42 @@ $('#cuadroBtn').addEventListener('click', async ()=>{
     showOk('Cuadro de pago guardado. Irá en la primera página del PowerPoint.');
     loadCuadroPreview();
   }catch(err){ if(err.message!=='HEIC') showErr(err.message); }
+});
+
+/* ---------- ADMIN: evidencia de afluencia ---------- */
+/* Fotos que sube cada promotor como evidencia de la afluencia de gente en su
+   tienda. Se muestran agrupadas por fecha y empleado/tienda; en el PowerPoint
+   del concentrado forman la última sección, "Evidencia de afluencia". */
+async function loadAfluenciaAdmin(){
+  const start=$('#aflStart').value, end=$('#aflEnd').value, emp=$('#aflEmp').value;
+  if(!start||!end) return showErr('Elige el rango de fechas.');
+  try{
+    let url='/api/afluencia?start='+start+'&end='+end;
+    if(emp) url+='&employee_id='+encodeURIComponent(emp);
+    const r=await api(url);
+    renderAfluenciaAdmin(r.evidencias||[]);
+  }catch(e){ showErr(e.message); }
+}
+function renderAfluenciaAdmin(list){
+  const box=$('#aflList');
+  if(!list.length){ box.innerHTML='<div class="empty"><div class="big">🧑‍🤝‍🧑</div><p>Aún no hay evidencia de afluencia en ese rango.</p></div>'; return; }
+  const groups=[]; const byKey={};
+  for(const ev of list){
+    const k=ev.date+'|'+ev.employee_id;
+    if(!byKey[k]){ byKey[k]={date:ev.date, name:ev.employee_name, store:storeLabel({store_chain:ev.store_chain, store_name:ev.store_name, store:ev.assigned_store}), photos:[]}; groups.push(byKey[k]); }
+    byKey[k].photos.push(ev);
+  }
+  box.innerHTML=groups.map(g=>'<div class="emp"><div class="name">'+fmtDate(g.date)+' – '+esc(g.name||'')+'</div>'
+    +'<div class="muted">'+esc(g.store||'—')+'</div>'
+    +'<div style="margin-top:8px">'+g.photos.map(ev=>
+      '<span style="display:inline-block;margin:0 8px 8px 0;text-align:center;vertical-align:top">'
+      +'<img class="thumb" src="'+esc(ev.url)+'" alt="Evidencia de afluencia" data-photo="'+esc(ev.url)+'"><br>'
+      +(ev.sin_exif ? sinExifBadge : '')
+      +'</span>').join('')+'</div></div>').join('');
+}
+$('#aflFilterBtn').addEventListener('click', loadAfluenciaAdmin);
+$('#aflList').addEventListener('click', e=>{
+  const img=e.target.closest('img[data-photo]'); if(img) openPhoto(img.dataset.photo);
 });
 
 /* ---------- ADMIN: portales ---------- */
@@ -853,7 +900,9 @@ async function renderEmployee(){
   $('#empWelcome').textContent='Hola, '+(me.name||'');
   $('#empStoreLine').textContent=(me.position||'')+' · '+(me.store||'');
   initCheckinStore();
-  loadTodayStatus(); loadMyIncidences(); loadMyCredential(); loadComprobacionGastos();
+  loadTodayStatus(); loadMyIncidences(); loadMyCredential(); loadComprobacionGastos(); loadAfluencia(); loadMonitoreo();
+  if(!monTick) monTick=setInterval(monTickUpdate, 1000);
+  if(!monPoll) monPoll=setInterval(()=>{ if(role==='employee' && me && !monOmitOpen) loadMonitoreo(true); }, 30000);
 }
 async function loadTodayStatus(){
   try{
@@ -992,6 +1041,431 @@ $('#gastosList').addEventListener('click', async e=>{
   if(!confirm('¿Borrar este comprobante de gasto?')) return;
   try{ await api('/api/employees/'+me.id+'/gastos/'+encodeURIComponent(b.dataset.delGasto),{method:'DELETE'}); showOk('Comprobante de gasto borrado.'); loadComprobacionGastos(); }
   catch(err){ showErr(err.message); }
+});
+
+/* ---------- EMPLEADO: evidencia de afluencia ---------- */
+/* Fotos de la afluencia de gente en la tienda, del día de hoy. Se procesan
+   como los comprobantes de gastos (metadatos EXIF leídos del archivo
+   original y marquita diminuta de esquina) y van al final del reporte
+   quincenal, en el apartado "Evidencia de afluencia". */
+async function loadAfluencia(){
+  if(!me) return;
+  try{
+    const r=await api('/api/employees/'+me.id+'/afluencia?date='+todayStr());
+    const list=r.evidencias||[];
+    const box=$('#afluenciaList');
+    if(!list.length){ box.innerHTML='<p class="muted">Hoy aún no subes evidencia de afluencia.</p>'; return; }
+    box.innerHTML='<p class="muted">Tu evidencia de afluencia de hoy ('+list.length+'):</p>'+list.map(ev=>
+      '<span style="display:inline-block;margin:0 8px 8px 0;text-align:center;vertical-align:top">'
+      +'<img class="thumb" src="'+ev.dataUrl+'" alt="Evidencia de afluencia" data-photo-src="'+ev.dataUrl+'"><br>'
+      +(ev.sin_exif ? sinExifBadge+'<br>' : '')
+      +'<button class="btn red small" type="button" data-del-afluencia="'+esc(ev.key)+'">Borrar</button></span>'
+    ).join('');
+  }catch(e){ /* no bloquea el resto */ }
+}
+$('#afluenciaBtn').addEventListener('click', async ()=>{
+  const files=Array.from($('#afluenciaFiles').files||[]);
+  if(!files.length) return showErr('Elige primero las fotos de evidencia de afluencia.');
+  try{
+    for(const f of files){
+      const photo=await processGastoPhoto(f);
+      await api('/api/employees/'+me.id+'/afluencia',{method:'POST', body:JSON.stringify(Object.assign({dataUrl:photo.dataUrl, date:todayStr()}, photo.capture))});
+    }
+    $('#afluenciaFiles').value='';
+    showOk('Evidencia de afluencia subida. Irá al final del reporte, en el apartado Evidencia de afluencia.');
+    loadAfluencia();
+  }catch(err){ if(err.message!=='HEIC') showErr(err.message); }
+});
+$('#afluenciaList').addEventListener('click', async e=>{
+  const img=e.target.closest('img[data-photo-src]'); if(img){ openPhoto(img.dataset.photoSrc); return; }
+  const b=e.target.closest('button[data-del-afluencia]'); if(!b) return;
+  if(!confirm('¿Borrar esta foto de evidencia de afluencia?')) return;
+  try{ await api('/api/employees/'+me.id+'/afluencia/'+encodeURIComponent(b.dataset.delAfluencia),{method:'DELETE'}); showOk('Foto de evidencia borrada.'); loadAfluencia(); }
+  catch(err){ showErr(err.message); }
+});
+
+/* ---------- EMPLEADO: monitoreo de afluencia (Fase 1) ---------- */
+/* Conteos cortos al inicio de cada hora, generados por el servidor desde la
+   asistencia real y la comida elegida por el promotor. El contador NO usa
+   teclado: Iniciar, +1 por cliente, −1 para corregir, y guardado automático
+   al terminar el periodo. El conteo en curso y los envíos que no llegaron
+   (sin internet / app cerrada) viven en localStorage y se sincronizan solos;
+   el servidor es idempotente por empleado+fecha+periodo, así que reenviar
+   nunca duplica. El promotor no puede editar un conteo ya guardado. */
+const MON_STATUS = {completado:'Completado', disponible:'Disponible', pendiente:'Pendiente', omitido:'Omitido'};
+const MON_BADGE = {completado:'mon-comp', disponible:'mon-disp', pendiente:'mon-pend', omitido:'mon-omit'};
+let monState = null;
+let monTick = null;
+let monPoll = null;
+let monOmitOpen = null;
+let monFinalizing = false;
+
+function monMinOf(hhmm){ const p=String(hhmm||'').split(':'); return p.length===2 ? Number(p[0])*60+Number(p[1]) : null; }
+function monNowMin(){ const d=new Date(); return d.getHours()*60+d.getMinutes()+d.getSeconds()/60; }
+function monLsGet(k, fb){ try{ const v=localStorage.getItem(k); return v?JSON.parse(v):fb; }catch(e){ return fb; } }
+function monLsSet(k, v){ try{ if(v==null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); }catch(e){} }
+function monQueue(){ return monLsGet('jmcc_mon_queue', []); }
+function monQueueAdd(item){ const q=monQueue(); if(!q.some(x=>x.client_key===item.client_key)){ q.push(item); monLsSet('jmcc_mon_queue', q); } }
+function monCur(){ return monLsGet('jmcc_mon_current', null); }
+function monSetCur(v){ monLsSet('jmcc_mon_current', v); }
+function monEsErrorDeConexion(e){ return !navigator.onLine || /No se pudo conectar/.test(e && e.message || ''); }
+
+async function monFlushQueue(){
+  if(!me || !token) return;
+  const q=monQueue(); if(!q.length) return;
+  const rest=[];
+  for(const item of q){
+    try{ await api(item.path, {method:'POST', body:JSON.stringify(item.body)}); }
+    catch(e){ rest.push(item); }
+  }
+  monLsSet('jmcc_mon_queue', rest);
+}
+window.addEventListener('online', ()=>{ monFlushQueue().then(()=>loadMonitoreo(true)); });
+
+/* Envío de un conteo u omisión: si no hay conexión, queda en la cola del
+   teléfono (con su client_key) y se sincroniza al volver el internet. */
+async function monSubmit(path, body){
+  try{ await api(path, {method:'POST', body:JSON.stringify(body)}); return true; }
+  catch(e){
+    if(monEsErrorDeConexion(e)){ monQueueAdd({client_key:body.client_key, path, body:Object.assign({}, body, {offline:true})}); return false; }
+    throw e;
+  }
+}
+
+async function loadMonitoreo(silent){
+  if(!me) return;
+  try{
+    await monFlushQueue();
+    const r=await api('/api/employees/'+me.id+'/monitoreo/hoy');
+    monState=r;
+    monRecoverCurrent();
+    renderMonitoreo();
+  }catch(e){
+    if(!silent){ const b=$('#monBody'); if(b) b.innerHTML='<p class="muted">No se pudo cargar tu monitoreo. Revisa tu conexión e inténtalo de nuevo.</p>'; }
+  }
+}
+/* Si la app se cerró a media captura, el conteo en curso sigue en el
+   teléfono: si su periodo ya terminó y aún no tiene registro, se envía tal
+   cual (el servidor lo acepta como sincronización tardía, sin duplicar). */
+function monRecoverCurrent(){
+  const cur=monCur(); if(!cur || !monState) return;
+  if(cur.date!==monState.date){
+    monSubmit('/api/employees/'+me.id+'/monitoreo/conteos', {date:cur.date, period_start:cur.period_start, count:cur.count, client_key:cur.client_key}).catch(()=>{});
+    monSetCur(null); return;
+  }
+  const per=(monState.periods||[]).find(p=>p.period_start===cur.period_start);
+  if(!per || per.conteo_id){ monSetCur(null); return; }
+  if(monNowMin()>=monMinOf(per.period_end)) monFinalizeCurrent();
+}
+function monTarget(){
+  if(!monState) return null;
+  const cur=monNowMin();
+  const ps=monState.periods||[];
+  let p=ps.find(p=>p.status==='disponible' && monMinOf(p.period_start)<=cur && cur<monMinOf(p.period_end));
+  if(p) return {p, phase:'activo'};
+  p=ps.find(p=>p.status==='disponible' && monMinOf(p.period_start)>cur);
+  if(p) return {p, phase:'siguiente'};
+  return null;
+}
+async function monFinalizeCurrent(){
+  if(monFinalizing) return;
+  const cur=monCur(); if(!cur) return;
+  monFinalizing=true;
+  try{
+    const ok=await monSubmit('/api/employees/'+me.id+'/monitoreo/conteos', {date:cur.date, period_start:cur.period_start, count:cur.count, client_key:cur.client_key});
+    monSetCur(null);
+    showOk(ok ? 'Conteo de las '+cur.period_start+' guardado: '+cur.count+' personas.'
+             : 'Sin conexión: tu conteo de las '+cur.period_start+' ('+cur.count+' personas) quedó guardado en tu teléfono y se enviará solo al volver el internet.');
+  }catch(e){ showErr(e.message); }
+  monFinalizing=false;
+  loadMonitoreo(true);
+}
+function monTickUpdate(){
+  if(!monState || role!=='employee' || !me) return;
+  const t=monTarget();
+  const wrap=$('#monCounter'); if(!wrap) return;
+  const inner=wrap.querySelector('.mon-counter');
+  // Si cambió el periodo objetivo o su fase, se vuelve a pintar el contador.
+  if(!t){ if(inner) renderMonitoreo(); return; }
+  if(!inner || inner.dataset.period!==t.p.period_start || inner.dataset.phase!==t.phase){ renderMonitoreo(); return; }
+  const timerEl=$('#monTimer');
+  if(timerEl && t.phase==='activo'){
+    const remain=monMinOf(t.p.period_end)-monNowMin();
+    const secs=Math.max(0, Math.floor(remain*60));
+    timerEl.textContent=String(Math.floor(secs/60)).padStart(2,'0')+':'+String(secs%60).padStart(2,'0');
+    const total=(monMinOf(t.p.period_end)-monMinOf(t.p.period_start))*60;
+    const prog=$('#monProg'); if(prog && total>0) prog.style.width=Math.min(100, Math.max(0, (1-secs/total)*100))+'%';
+  }
+  const cur=monCur();
+  if(cur && cur.started && monState.date===cur.date){
+    const per=(monState.periods||[]).find(p=>p.period_start===cur.period_start);
+    if(per && per.conteo_id) monSetCur(null);
+    else if(per && monNowMin()>=monMinOf(per.period_end)) monFinalizeCurrent();
+  }
+}
+function monCounterHtml(){
+  const t=monTarget();
+  if(!t) return '<p class="muted" style="margin-top:14px">No hay un conteo en curso ni próximo por ahora.</p>';
+  const p=t.p;
+  const cur=monCur();
+  const started=!!(cur && cur.started && cur.date===monState.date && cur.period_start===p.period_start);
+  let h='<div class="mon-counter" data-period="'+p.period_start+'" data-phase="'+t.phase+'">'
+    +'<p class="muted" style="text-align:center;margin-bottom:2px">'+(t.phase==='activo'?'Conteo en curso':'Próximo conteo')+' · '+esc(storeLabel(monState.attendance)||'')+'</p>'
+    +'<div class="mon-period">'+p.period_start+' – '+p.period_end+'</div>';
+  if(t.phase==='siguiente'){
+    h+='<p class="muted" style="text-align:center">Empieza a las '+p.period_start+'. La app te avisa 5 minutos antes, aquí mismo.</p>'
+      +'<button class="btn block" type="button" disabled>Esperando la hora del conteo…</button>';
+  } else if(!started){
+    h+='<button id="monStartBtn" class="btn green block" type="button">▶ Iniciar conteo</button>'
+      +'<p class="muted small" style="text-align:center">Sin teclado: al iniciar corre el temporizador del periodo y solo tocas <strong>+1</strong> por cada cliente que pase frente a tu exhibidor.</p>';
+  } else {
+    h+='<div class="mon-timer" id="monTimer">--:--</div>'
+      +'<div class="mon-progress"><div id="monProg" style="width:0%"></div></div>'
+      +'<div class="mon-count" id="monCountNum">'+cur.count+'</div>'
+      +'<p class="muted" style="text-align:center;margin:0">personas cliente contadas</p>'
+      +'<div class="checkin-grid"><button id="monPlusBtn" class="btn green mon-plus" type="button">+1<br><span class="small">Persona</span></button>'
+      +'<button id="monMinusBtn" class="btn ghost mon-plus" type="button">−1<br><span class="small">Corregir</span></button></div>'
+      +'<p class="muted small" style="text-align:center">Se guarda solo al terminar el periodo. Si se cierra la app o se va el internet, tu conteo no se pierde: queda en tu teléfono y se envía al volver la conexión.</p>';
+  }
+  return h+'</div>';
+}
+function monBindCounter(){
+  const start=$('#monStartBtn');
+  if(start) start.addEventListener('click', ()=>{
+    const t=monTarget(); if(!t) return;
+    monSetCur({date:monState.date, period_start:t.p.period_start, count:0, started:true,
+      client_key:me.id+'-'+monState.date+'-'+t.p.period_start+'-'+Date.now().toString(36)});
+    renderMonitoreo();
+  });
+  const plus=$('#monPlusBtn');
+  if(plus) plus.addEventListener('click', ()=>{
+    const cur=monCur(); if(!cur) return;
+    cur.count+=1; monSetCur(cur);
+    const n=$('#monCountNum'); if(n) n.textContent=cur.count;
+  });
+  const minus=$('#monMinusBtn');
+  if(minus) minus.addEventListener('click', ()=>{
+    const cur=monCur(); if(!cur) return;
+    cur.count=Math.max(0, cur.count-1); monSetCur(cur);
+    const n=$('#monCountNum'); if(n) n.textContent=cur.count;
+  });
+}
+function monPeriodRowHtml(p, r){
+  let h='<div class="emp" style="margin-top:8px"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">'
+    +'<strong>'+p.period_start+' – '+p.period_end+'</strong><span class="badge '+MON_BADGE[p.status]+'">'+MON_STATUS[p.status]+'</span></div>';
+  if(p.status==='completado') h+='<div class="muted">Conteo: <strong>'+p.count+'</strong> personas cliente · Afluencia estimada en la hora: <strong>'+p.estimada_hora+'</strong></div>';
+  if(p.status==='omitido') h+='<div class="muted">Motivo: '+esc(p.omit_reason_label||'')+(p.omit_note?' — '+esc(p.omit_note):'')+' · Etiqueta en reporte: <strong>'+esc(p.omit_tag||'')+'</strong></div>';
+  if(p.status==='pendiente') h+='<div class="muted">El periodo terminó y sigue en tolerancia: si no pudiste contarlo, regístralo como omisión con su motivo.</div>';
+  const canOmit = p.status==='pendiente' || (p.status==='omitido' && !p.conteo_id);
+  if(canOmit){
+    h+='<div class="btn-row"><button class="btn ghost small" type="button" data-mon-omit="'+p.period_start+'">'+(monOmitOpen===p.period_start?'Cerrar':'No pude contar: registrar omisión')+'</button></div>';
+    if(monOmitOpen===p.period_start){
+      h+='<div class="mon-omit-form"><label for="monOmitReason">Motivo de la omisión</label>'
+        +'<select id="monOmitReason">'+(r.reasons||[]).map(x=>'<option value="'+x.key+'">'+esc(x.label)+'</option>').join('')+'</select>'
+        +'<label for="monOmitNote">Detalle (obligatorio si eliges «Otro»)</label>'
+        +'<input id="monOmitNote" type="text" placeholder="Describe el motivo" maxlength="300">'
+        +'<button class="btn small" type="button" data-mon-omit-send="'+p.period_start+'">Guardar omisión</button></div>';
+    }
+  }
+  return h+'</div>';
+}
+function renderMonitoreo(){
+  const r=monState; if(!r) return;
+  const avisos=$('#monAvisos');
+  if(avisos){
+    avisos.innerHTML=(r.avisos||[]).map(a=>'<div class="banner '+(a.tipo==='pendiente'?'error':'info')+'" style="margin-top:10px">'+esc(a.mensaje)+'</div>').join('')
+      +(monQueue().length?'<div class="banner info" style="margin-top:10px">Tienes '+monQueue().length+' registro(s) de monitoreo guardados en tu teléfono esperando conexión. Se enviarán solos cuando vuelva el internet.</div>':'');
+  }
+  const box=$('#monBody'); if(!box) return;
+  if(!r.enabled){ box.innerHTML='<p class="muted">El monitoreo de afluencia está desactivado para ti. Tu asistencia y tu evidencia de afluencia siguen funcionando como siempre.</p>'; return; }
+  if(!r.attendance || r.attendance.kind!=='trabajo' || !r.attendance.checkin_time){
+    box.innerHTML='<p class="muted">Haz tu <strong>check-in</strong> de hoy para activar tus conteos: los periodos se generan con tu hora real de entrada, una ventana de '+r.config.duration_min+' minutos al inicio de cada hora.</p>'; return;
+  }
+  const att=r.attendance;
+  let html='<p><strong>'+esc(storeLabel(att)||'—')+'</strong> · Entrada: <strong>'+esc(att.checkin_time)+'</strong>'
+    +(att.checkout_time?' · Salida: <strong>'+esc(att.checkout_time)+'</strong>':'')+' · Proyecto: EcoFlow</p>';
+  html+='<div class="mon-meal"><p style="margin:0"><strong>Tu hora de comida de hoy:</strong> '+(r.meal? esc(r.meal.meal_start)+' – '+esc(r.meal.meal_end) : 'aún no la eliges')+'</p>'
+    +'<div class="btn-row" style="align-items:flex-end"><span style="flex:1;min-width:160px"><label for="monMealInput" style="margin-top:8px">Hora en que sales a comer</label>'
+    +'<input id="monMealInput" type="time" value="'+(r.meal?esc(r.meal.meal_start):'')+'"></span>'
+    +'<button id="monMealBtn" class="btn small" type="button">'+(r.meal?'Cambiar mi comida':'Guardar mi comida (1 hora)')+'</button></div>'
+    +'<p class="muted small">La comida dura exactamente 1 hora y en esa hora no tienes conteos. Puedes cambiarla durante el día; el cambio NO borra conteos ni omisiones ya registrados.</p></div>';
+  html+='<div id="monCounter">'+monCounterHtml()+'</div>';
+  html+='<h3 style="margin-top:18px">Tus periodos de hoy</h3>';
+  if(r.sin_salida) html+='<p class="muted">Este día no tiene salida registrada; no se pueden generar los periodos.</p>';
+  if(!r.periods.length) html+='<p class="muted">Por ahora no hay periodos de conteo: se genera uno de '+r.config.duration_min+' minutos al inicio de cada hora, dentro de tu entrada y salida y fuera de tu comida.</p>';
+  else html+=r.periods.map(p=>monPeriodRowHtml(p, r)).join('');
+  const s=r.resumen;
+  html+='<p class="muted small" style="margin-top:12px">Hoy: '+s.completados+' completados · '+s.omitidos+' omitidos · '+s.pendientes+' pendientes · Afluencia estimada del día: <strong>'+s.estimada_diaria+'</strong> personas.</p>';
+  box.innerHTML=html;
+  const mb=$('#monMealBtn'); if(mb) mb.addEventListener('click', monSaveMeal);
+  box.querySelectorAll('[data-mon-omit]').forEach(b=>b.addEventListener('click', ()=>{
+    monOmitOpen = monOmitOpen===b.dataset.monOmit ? null : b.dataset.monOmit;
+    renderMonitoreo();
+  }));
+  box.querySelectorAll('[data-mon-omit-send]').forEach(b=>b.addEventListener('click', ()=>monSendOmission(b.dataset.monOmitSend)));
+  monBindCounter();
+  monTickUpdate();
+}
+async function monSaveMeal(){
+  const v=$('#monMealInput').value;
+  if(!v) return showErr('Elige la hora en que sales a comer.');
+  try{
+    const r=await api('/api/employees/'+me.id+'/monitoreo/comida',{method:'POST', body:JSON.stringify({date:monState.date, meal_start:v})});
+    showOk('Hora de comida guardada: '+r.meal.meal_start+' – '+r.meal.meal_end+' (1 hora, sin conteos).');
+    loadMonitoreo(true);
+  }catch(e){ showErr(e.message); }
+}
+async function monSendOmission(periodStart){
+  const reason=($('#monOmitReason')||{}).value||'';
+  const note=(($('#monOmitNote')||{}).value||'').trim();
+  if(!reason) return showErr('Elige el motivo de la omisión.');
+  if(reason==='otro' && !note) return showErr('Escribe el detalle de la omisión (elegiste «Otro»).');
+  const body={date:monState.date, period_start:periodStart, reason, note, client_key:me.id+'-omit-'+monState.date+'-'+periodStart};
+  try{
+    const ok=await monSubmit('/api/employees/'+me.id+'/monitoreo/omisiones', body);
+    monOmitOpen=null;
+    showOk(ok ? 'Omisión de las '+periodStart+' registrada con su motivo.'
+              : 'Sin conexión: tu omisión de las '+periodStart+' quedó guardada en tu teléfono y se enviará sola al volver el internet.');
+    loadMonitoreo(true);
+  }catch(e){ showErr(e.message); }
+}
+
+/* ---------- ADMIN: monitoreo de afluencia (Fase 1) ---------- */
+const MON_REASONS_TXT='atendiendo_cliente, demostracion, cerrando_venta, comida, incidencia_tienda, problema_tecnico, otro';
+let monAdminData=null;
+function monSemBadge(s){
+  if(!s) return '';
+  const cls={excelente:'sem-excelente', aceptable:'sem-aceptable', seguimiento:'sem-seguimiento', atencion:'sem-atencion', sin_datos:'sem-sin'}[s.nivel]||'sem-sin';
+  return '<span class="badge '+cls+'">'+esc(s.etiqueta)+'</span>';
+}
+function monFiltersQuery(){
+  let q='start='+$('#monStart').value+'&end='+$('#monEnd').value;
+  const emp=$('#monEmp').value, chain=$('#monChain').value, store=$('#monStore').value.trim();
+  if(emp) q+='&employee_id='+encodeURIComponent(emp);
+  if(chain) q+='&store_chain='+encodeURIComponent(chain);
+  if(store) q+='&store_name='+encodeURIComponent(store);
+  return q;
+}
+async function loadMonitoreoAdmin(){
+  const start=$('#monStart').value, end=$('#monEnd').value;
+  if(!start||!end) return showErr('Elige el rango de fechas.');
+  try{
+    const r=await api('/api/monitoreo/analisis?'+monFiltersQuery());
+    renderMonitoreoAdmin(r);
+  }catch(e){ showErr(e.message); }
+  loadMonitoreoConfig();
+}
+function renderMonitoreoAdmin(r){
+  monAdminData=r;
+  const t=r.totals;
+  $('#monCfgDurLabel').textContent=r.config.duration_min;
+  $('#monSummary').innerHTML='<div class="emp"><div class="name">Resumen del rango</div>'
+    +'<div style="margin-top:6px">Cumplimiento: <strong>'+(t.cumplimiento==null?'—':t.cumplimiento+'%')+'</strong> '+monSemBadge(t.semaforo)+'</div>'
+    +'<div class="muted">Periodos exigibles: '+t.exigibles+' · Completados: '+t.completados+' · Omitidos: '+t.omitidos+' · Pendientes: '+t.pendientes+' · Incidencias: '+t.incidencias+' · Afluencia estimada total: <strong>'+t.estimada_diaria+'</strong> personas</div></div>';
+  const days=r.days||[];
+  $('#monDays').innerHTML = !days.length ? '<div class="empty"><div class="big">📊</div><p>Sin registros de asistencia con check-in en ese rango.</p></div>'
+    : '<h3>Por día y promotor</h3><div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Promotor</th><th>Tienda</th><th>Exig.</th><th>Compl.</th><th>Omit.</th><th>Cumpl.</th><th>Semáforo</th><th>Est. día</th></tr></thead><tbody>'
+      + days.map(d=>'<tr><td>'+fmtDate(d.date)+(d.sin_salida?'<br><span class="badge mon-omit">Sin salida</span>':'')+'</td><td><strong>'+esc(d.employee_name)+'</strong></td><td>'+esc(storeLabel(d)||'—')+'</td><td>'+d.resumen.exigibles+'</td><td>'+d.resumen.completados+'</td><td>'+d.resumen.omitidos+'</td><td>'+(d.resumen.cumplimiento==null?'—':d.resumen.cumplimiento+'%')+'</td><td>'+monSemBadge(d.resumen.semaforo)+'</td><td>'+d.resumen.estimada_diaria+'</td></tr>').join('')
+      + '</tbody></table></div>';
+  const rows=[];
+  for(const d of days) for(const p of d.periods) rows.push({d, p});
+  $('#monTable').innerHTML = !rows.length ? ''
+    : '<h3>Concentrado por periodo</h3><div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Promotor / Tienda</th><th>Periodo</th><th>Estatus</th><th>Conteo</th><th>Est./hora</th><th>Motivo / Etiqueta</th><th></th></tr></thead><tbody>'
+      + rows.map(({d, p})=>'<tr><td>'+fmtDate(d.date)+'</td><td><strong>'+esc(d.employee_name)+'</strong><br><span class="muted">'+esc(storeLabel(d)||'—')+'</span></td>'
+        +'<td>'+p.period_start+'–'+p.period_end+'</td><td><span class="badge '+MON_BADGE[p.status]+'">'+MON_STATUS[p.status]+'</span></td>'
+        +'<td>'+(p.status==='completado'?p.count:'—')+'</td><td>'+(p.estimada_hora==null?'—':p.estimada_hora)+'</td>'
+        +'<td>'+(p.status==='omitido'? esc(p.omit_reason_label||'')+(p.omit_note?'<br><span class="muted small">'+esc(p.omit_note)+'</span>':'')+'<br><span class="badge mon-omit">'+esc(p.omit_tag||'')+'</span>' : '—')+'</td>'
+        +'<td>'+(p.conteo_id?'<button class="btn ghost small" type="button" data-mon-fix="'+p.conteo_id+'">Corregir</button>':'')+'</td></tr>').join('')
+      + '</tbody></table></div>';
+}
+$('#monTable').addEventListener('click', async e=>{
+  const b=e.target.closest('button[data-mon-fix]'); if(!b) return;
+  const id=Number(b.dataset.monFix);
+  let found=null;
+  for(const d of (monAdminData?monAdminData.days:[])) for(const p of d.periods) if(p.conteo_id===id) found={d, p};
+  if(!found) return showErr('Vuelve a cargar el análisis para corregir.');
+  const p=found.p, quien=found.d.employee_name;
+  try{
+    if(p.status==='completado'){
+      const modo=prompt('Registro de las '+p.period_start+' de '+quien+': conteo actual '+p.count+'.\n\nEscribe el NUEVO CONTEO y acepta para corregirlo.\nDéjalo vacío y acepta para cambiarlo a OMISIÓN.', String(p.count));
+      if(modo===null) return;
+      if(modo.trim()===''){
+        const rk=prompt('Motivo de la omisión (escribe la clave exacta):\n'+MON_REASONS_TXT, 'atendiendo_cliente');
+        if(!rk) return;
+        let note='';
+        if(rk.trim()==='otro'){ note=prompt('Detalle de la omisión (obligatorio para «otro»):')||''; if(!note.trim()) return showErr('El motivo «otro» necesita detalle.'); }
+        await api('/api/monitoreo/conteos/'+id,{method:'PUT', body:JSON.stringify({status:'omitido', omit_reason:rk.trim(), omit_note:note})});
+      } else {
+        const n=Number(modo); if(!Number.isInteger(n)||n<0) return showErr('El conteo debe ser un entero de 0 en adelante.');
+        await api('/api/monitoreo/conteos/'+id,{method:'PUT', body:JSON.stringify({count:n})});
+      }
+    } else {
+      const modo=prompt('Registro omitido de las '+p.period_start+' de '+quien+' ('+(p.omit_reason_label||'')+').\n\nEscribe el CONTEO real y acepta para marcarlo completado.\nDéjalo vacío y acepta para cambiar solo el motivo.', '');
+      if(modo===null) return;
+      if(modo.trim()===''){
+        const rk=prompt('Nuevo motivo (escribe la clave exacta):\n'+MON_REASONS_TXT, p.omit_reason||'atendiendo_cliente');
+        if(!rk) return;
+        let note=p.omit_note||'';
+        if(rk.trim()==='otro'){ note=prompt('Detalle de la omisión (obligatorio para «otro»):', note)||''; if(!note.trim()) return showErr('El motivo «otro» necesita detalle.'); }
+        await api('/api/monitoreo/conteos/'+id,{method:'PUT', body:JSON.stringify({omit_reason:rk.trim(), omit_note:note})});
+      } else {
+        const n=Number(modo); if(!Number.isInteger(n)||n<0) return showErr('El conteo debe ser un entero de 0 en adelante.');
+        await api('/api/monitoreo/conteos/'+id,{method:'PUT', body:JSON.stringify({status:'completado', count:n})});
+      }
+    }
+    showOk('Corrección guardada. Quedó registrada en la auditoría.');
+    loadMonitoreoAdmin();
+  }catch(err){ showErr(err.message); }
+});
+$('#monFilterBtn').addEventListener('click', loadMonitoreoAdmin);
+$('#monExportDetBtn').addEventListener('click', async ()=>{
+  try{ await downloadBlob('/api/monitoreo/export.csv?tipo=detalle&'+monFiltersQuery(), 'monitoreo-afluencia-detalle.csv'); showOk('Detalle exportado en CSV (se abre en Excel).'); }
+  catch(e){ showErr(e.message); }
+});
+$('#monExportConcBtn').addEventListener('click', async ()=>{
+  try{ await downloadBlob('/api/monitoreo/export.csv?tipo=concentrado&'+monFiltersQuery(), 'monitoreo-afluencia-concentrado.csv'); showOk('Concentrado por sucursal exportado en CSV (se abre en Excel).'); }
+  catch(e){ showErr(e.message); }
+});
+$('#monCorrBtn').addEventListener('click', async ()=>{
+  try{
+    const r=await api('/api/monitoreo/correcciones');
+    const start=$('#monStart').value, end=$('#monEnd').value;
+    const list=(r.correcciones||[]).filter(c=>(!start||c.date>=start)&&(!end||c.date<=end));
+    $('#monCorrList').innerHTML = !list.length ? '<p class="muted">Sin correcciones en ese rango.</p>'
+      : '<div class="table-wrap"><table><thead><tr><th>Cuándo</th><th>Promotor</th><th>Fecha / Periodo</th><th>Campo</th><th>Antes</th><th>Ahora</th><th>Por</th></tr></thead><tbody>'
+      + list.map(c=>'<tr><td>'+esc(String(c.created_at||'').slice(0,16).replace('T',' '))+'</td><td>'+esc(c.employee_name||'')+'</td><td>'+fmtDate(c.date)+' '+esc(c.period_start)+'</td><td>'+esc(c.field)+'</td><td>'+esc(c.old_value==null?'—':c.old_value)+'</td><td>'+esc(c.new_value==null?'—':c.new_value)+'</td><td>'+esc(c.changed_by||'')+'</td></tr>').join('')
+      + '</tbody></table></div>';
+  }catch(e){ showErr(e.message); }
+});
+async function loadMonitoreoConfig(){
+  try{
+    const r=await api('/api/monitoreo/config');
+    $('#monCfgDur').value=r.config.duration_min;
+    $('#monCfgTol').value=r.config.tolerance_min;
+    $('#monCfgDurLabel').textContent=r.config.duration_min;
+  }catch(e){ /* la configuración es secundaria si falla la carga */ }
+  renderMonToggles();
+}
+function renderMonToggles(){
+  const box=$('#monEmpToggles'); if(!box) return;
+  if(!employees.length){ box.innerHTML='<p class="muted">Aún no hay empleados.</p>'; return; }
+  box.innerHTML=employees.map(e=>'<label style="display:flex;align-items:center;gap:10px;font-weight:600;margin:8px 0;cursor:pointer"><input type="checkbox" style="width:auto" data-mon-toggle="'+e.id+'" '+(e.monitoreo_enabled?'checked':'')+'> '+esc(e.name)+' <span class="muted small">'+esc(e.store||'')+'</span></label>').join('');
+}
+$('#monEmpToggles').addEventListener('change', async e=>{
+  const cb=e.target.closest('input[data-mon-toggle]'); if(!cb) return;
+  try{
+    await api('/api/employees/'+cb.dataset.monToggle+'/monitoreo/activo',{method:'POST', body:JSON.stringify({enabled:cb.checked})});
+    showOk('Monitoreo '+(cb.checked?'activado':'desactivado')+' para ese promotor.');
+    loadEmployees();
+  }catch(err){ showErr(err.message); cb.checked=!cb.checked; }
+});
+$('#monCfgSaveBtn').addEventListener('click', async ()=>{
+  const d=Number($('#monCfgDur').value), t=Number($('#monCfgTol').value);
+  try{
+    const r=await api('/api/monitoreo/config',{method:'PUT', body:JSON.stringify({duration_min:d, tolerance_min:t})});
+    $('#monCfgDurLabel').textContent=r.config.duration_min;
+    showOk('Configuración del monitoreo guardada: conteo de '+r.config.duration_min+' min, tolerancia de '+r.config.tolerance_min+' min.');
+  }catch(e){ showErr(e.message); }
 });
 
 /* ---------- inicio ---------- */

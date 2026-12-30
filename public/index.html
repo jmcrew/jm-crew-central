@@ -70,6 +70,8 @@
         <button type="button" data-tab="asistencia">Asistencia</button>
         <button type="button" data-tab="incidencias">Incidencias</button>
         <button type="button" data-tab="concentrado">Concentrado</button>
+        <button type="button" data-tab="evidencia">Evidencia</button>
+        <button type="button" data-tab="monitoreo">Monitoreo</button>
         <button type="button" data-tab="portales">Portales</button>
         <button type="button" data-tab="respaldo">Respaldo</button>
       </nav>
@@ -143,6 +145,66 @@
         <input id="cuadroFile" type="file" accept="image/*">
         <button id="cuadroBtn" class="btn block" type="button">Subir cuadro de pago</button>
         <div id="cuadroPreview" style="margin-top:14px"></div>
+      </div>
+    </div>
+
+    <!-- Evidencia de afluencia -->
+    <div id="tab-evidencia" class="tab-page hidden">
+      <div class="card">
+        <h2><span class="eyebrow">Tiendas</span>Evidencia de afluencia</h2>
+        <p class="muted">Fotos que suben los promotores como evidencia de la afluencia de gente en su tienda. En el PowerPoint del concentrado van al final, en la sección <strong>Evidencia de afluencia</strong>, agrupadas por fecha y empleado.</p>
+        <div class="grid2">
+          <div><label for="aflStart">Desde</label><input id="aflStart" type="date"></div>
+          <div><label for="aflEnd">Hasta</label><input id="aflEnd" type="date"></div>
+        </div>
+        <label for="aflEmp">Empleado</label>
+        <select id="aflEmp"><option value="">Todos los empleados</option></select>
+        <button id="aflFilterBtn" class="btn block" type="button">Buscar evidencia</button>
+        <div id="aflList" style="margin-top:14px"></div>
+      </div>
+    </div>
+
+    <!-- Monitoreo de afluencia (Fase 1) -->
+    <div id="tab-monitoreo" class="tab-page hidden">
+      <div class="card">
+        <h2><span class="eyebrow">Tiendas</span>Análisis de afluencia</h2>
+        <p class="muted">Conteos de afluencia de <strong id="monCfgDurLabel">5</strong> minutos al inicio de cada hora, dentro de la entrada/salida real de cada promotor y fuera de su hora de comida. Una omisión nunca cuenta como cero: queda registrada con su motivo y etiqueta. Proyecto: <strong>EcoFlow</strong>.</p>
+        <div class="grid2">
+          <div><label for="monStart">Desde</label><input id="monStart" type="date"></div>
+          <div><label for="monEnd">Hasta</label><input id="monEnd" type="date"></div>
+        </div>
+        <div class="grid2">
+          <div><label for="monEmp">Promotor</label><select id="monEmp"><option value="">Todos los promotores</option></select></div>
+          <div><label for="monChain">Cadena</label><select id="monChain"><option value="">Todas las cadenas</option><option value="Office Depot">Office Depot</option><option value="Sam's Club">Sam's Club</option></select></div>
+        </div>
+        <label for="monStore">Sucursal (texto)</label>
+        <input id="monStore" type="text" placeholder="Ej. Querétaro" autocomplete="off">
+        <button id="monFilterBtn" class="btn block" type="button">Ver análisis</button>
+        <div class="btn-row">
+          <button id="monExportDetBtn" class="btn ghost small" type="button">Exportar detalle (CSV)</button>
+          <button id="monExportConcBtn" class="btn ghost small" type="button">Exportar concentrado por sucursal (CSV)</button>
+        </div>
+        <div id="monSummary" style="margin-top:14px"></div>
+        <div id="monDays" style="margin-top:14px"></div>
+        <div id="monTable" style="margin-top:14px"></div>
+      </div>
+      <div class="card">
+        <h2><span class="eyebrow">Ajustes</span>Configuración del monitoreo</h2>
+        <p class="muted">Se aplica sin programador. La duración define la ventana de conteo al inicio de cada hora; la tolerancia es el tiempo extra para capturar u omitir con motivo un periodo ya terminado.</p>
+        <div class="grid2">
+          <div><label for="monCfgDur">Duración del conteo (minutos)</label><input id="monCfgDur" type="number" min="1" max="60" step="1"></div>
+          <div><label for="monCfgTol">Tolerancia (minutos)</label><input id="monCfgTol" type="number" min="0" max="240" step="1"></div>
+        </div>
+        <button id="monCfgSaveBtn" class="btn block" type="button">Guardar configuración</button>
+        <h3 style="margin-top:22px">Módulo activo por promotor</h3>
+        <p class="muted small">Apagar el módulo para un promotor solo oculta sus conteos: su asistencia y su evidencia de afluencia no se tocan.</p>
+        <div id="monEmpToggles"></div>
+      </div>
+      <div class="card">
+        <h2><span class="eyebrow">Auditoría</span>Correcciones del administrador</h2>
+        <p class="muted">El promotor no puede editar un conteo ya guardado. Toda corrección del administrador queda registrada aquí: quién, cuándo, qué campo y el valor anterior y nuevo.</p>
+        <button id="monCorrBtn" class="btn ghost block" type="button">Ver correcciones del rango</button>
+        <div id="monCorrList" style="margin-top:14px"></div>
       </div>
     </div>
 
@@ -283,6 +345,15 @@
     </div>
 
 
+    <div class="card" id="monCard">
+      <h2>Monitoreo de afluencia</h2>
+      <p class="muted">Cada hora tienes un conteo corto (5 minutos) al inicio de la hora. Cuenta <strong>solo personas cliente</strong> que pasen frente a tu exhibidor, <strong>una vez por persona</strong>. No cuentes personal de la tienda ni a otros promotores.</p>
+      <div id="monAvisos"></div>
+      <div id="monBody">
+        <p class="muted">Cargando tu monitoreo de hoy…</p>
+      </div>
+    </div>
+
     <div class="card">
       <h2>Descanso / Capacitación</h2>
       <p class="muted">Marca el día de hoy como descanso o capacitación.</p>
@@ -329,6 +400,16 @@
       <input id="gastoFiles" type="file" accept="image/*" multiple>
       <button id="gastoBtn" class="btn block teal" type="button">Subir comprobantes de gastos</button>
       <div id="gastosList" style="margin-top:14px"></div>
+    </div>
+
+    <div class="card">
+      <h2>Evidencia de afluencia</h2>
+      <p class="muted">Sube fotos de la afluencia de gente en tu tienda el día de hoy; puedes subir varias. Aparecen al final del reporte quincenal, en el apartado <strong>Evidencia de afluencia</strong>.</p>
+      <p class="muted small">📸 Sube fotos reales de la tienda (la gente en los pasillos y cajas), tomadas hoy: la foto real ayuda a respaldar la afluencia sin problemas.</p>
+      <label for="afluenciaFiles">Fotos de evidencia de afluencia de hoy (puedes elegir varias)</label>
+      <input id="afluenciaFiles" type="file" accept="image/*" multiple>
+      <button id="afluenciaBtn" class="btn block teal" type="button">Subir evidencia de afluencia</button>
+      <div id="afluenciaList" style="margin-top:14px"></div>
     </div>
 
     <div class="card">

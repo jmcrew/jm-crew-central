@@ -167,6 +167,26 @@ footer b{color:var(--navy)}
 .img-fit{max-width:100%;object-fit:contain;background:#f1f5f9;border:1px solid var(--line);border-radius:var(--radius-sm);display:block}
 .modal .close-x{float:right}
 
+/* ---------- Monitoreo de afluencia (Fase 1) ---------- */
+.badge.mon-comp{background:var(--green-bg);color:var(--green)}
+.badge.mon-disp{background:var(--info-bg);color:var(--info)}
+.badge.mon-pend{background:var(--amber-bg);color:var(--amber)}
+.badge.mon-omit{background:var(--red-bg);color:var(--red)}
+.badge.sem-excelente{background:var(--green-bg);color:var(--green)}
+.badge.sem-aceptable{background:var(--info-bg);color:var(--info)}
+.badge.sem-seguimiento{background:var(--amber-bg);color:var(--amber)}
+.badge.sem-atencion{background:var(--red-bg);color:var(--red)}
+.badge.sem-sin{background:#e5e7eb;color:#6b7280}
+.mon-meal{border:1px solid var(--line);border-radius:var(--radius);padding:14px 16px;margin-top:14px;background:#fbfcfd}
+.mon-counter{margin-top:16px;border:1.5px solid var(--navy-soft);border-radius:var(--radius);padding:16px;background:var(--lime-soft)}
+.mon-period{text-align:center;font-size:1.5rem;font-weight:800;color:var(--navy);letter-spacing:.01em}
+.mon-timer{text-align:center;font-size:1.7rem;font-weight:800;color:var(--navy-2);margin-top:6px;font-variant-numeric:tabular-nums}
+.mon-count{text-align:center;font-size:4.4rem;font-weight:800;color:var(--navy);line-height:1.05;font-variant-numeric:tabular-nums}
+.mon-progress{height:12px;background:#fff;border:1px solid var(--line);border-radius:999px;overflow:hidden;margin:10px 0 4px}
+.mon-progress>div{height:100%;background:var(--navy);transition:width .5s linear}
+.mon-plus{font-size:1.15rem;padding:20px 10px;flex-direction:column;gap:2px}
+.mon-omit-form{border-top:1px dashed var(--line);margin-top:10px;padding-top:4px}
+
 /* ---------- Ajustes móvil ---------- */
 @media(max-width:600px){
   body{font-size:15.5px}
